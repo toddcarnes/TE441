@@ -1,0 +1,198 @@
+name: Release SDK Bundles
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-sdk-bundles:
+    name: Build SDK (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            archive: tar.gz
+          - os: macos-latest
+            platform: macos-arm64
+            archive: tar.gz
+          - os: windows-latest
+            platform: windows-x64
+            archive: zip
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure CMake
+        shell: bash
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DTE441_BUILD_EXAMPLES=ON
+          -DTE441_BUILD_TESTS=ON
+          -DTE441_BUILD_TOOLS=ON
+          -DTE441_BUILD_GENERATORS=OFF
+          -DTE441_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Run CTest verification suite
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Install into staging folder
+        shell: bash
+        run: |
+          STAGE_NAME="te441-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}"
+          cmake --install build --config Release --prefix "stage/${STAGE_NAME}"
+
+      - name: Smoke-test installed te441_demo
+        shell: bash
+        run: |
+          STAGE_DIR="stage/te441-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}"
+          if [ -x "${STAGE_DIR}/bin/te441_demo.exe" ]; then
+            "${STAGE_DIR}/bin/te441_demo.exe" "${STAGE_DIR}/data/TE441p.bin"
+          else
+            "${STAGE_DIR}/bin/te441_demo" "${STAGE_DIR}/data/TE441p.bin"
+          fi
+
+      - name: Package SDK archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          STAGE_NAME="te441-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}"
+          tar -czf "dist/${STAGE_NAME}.tar.gz" -C stage "${STAGE_NAME}"
+
+      - name: Package SDK archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stageName = "te441-${{ steps.meta.outputs.tag }}-${{ matrix.platform }}"
+          Compress-Archive -Path "stage/$stageName" -DestinationPath "dist/$stageName.zip"
+
+      - name: Upload SDK bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ matrix.platform }}
+          path: dist/*
+
+  build-src-sdk:
+    name: Package Minimal C17 Source SDK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Stage and zip minimal C17 source SDK
+        shell: bash
+        run: |
+          STAGE_NAME="te441-${{ steps.meta.outputs.tag }}-src-sdk"
+          ROOT="stage/${STAGE_NAME}"
+          mkdir -p "${ROOT}/include" "${ROOT}/src" "${ROOT}/examples" "${ROOT}/data" "${ROOT}/docs" dist
+          cp include/te441.h include/de441_constants.h "${ROOT}/include/"
+          cp src/te441.c src/de441_constants.c "${ROOT}/src/"
+          cp examples/demo.c "${ROOT}/examples/"
+          cp data/TE441p.bin data/SHA256SUMS.txt "${ROOT}/data/"
+          cp docs/FORMAT.md docs/BENCHMARKS.md "${ROOT}/docs/"
+          cp CMakeLists.txt README.md LICENSE "${ROOT}/"
+          (cd stage && zip -r "../dist/${STAGE_NAME}.zip" "${STAGE_NAME}")
+
+      - name: Verify minimal C17 source SDK builds standalone
+        shell: bash
+        run: |
+          STAGE_NAME="te441-${{ steps.meta.outputs.tag }}-src-sdk"
+          mkdir -p verify
+          unzip -q "dist/${STAGE_NAME}.zip" -d verify
+          cmake -S "verify/${STAGE_NAME}" -B verify/build -DCMAKE_BUILD_TYPE=Release -DTE441_WARNINGS_AS_ERRORS=ON
+          cmake --build verify/build --config Release
+          ./verify/build/te441_demo "verify/${STAGE_NAME}/data/TE441p.bin"
+
+      - name: Upload source SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-src
+          path: dist/*
+
+  publish-draft-release:
+    name: Create Draft GitHub Release
+    needs: [build-sdk-bundles, build-src-sdk]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download all SDK bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SDK_SHA256SUMS.txt
+        shell: bash
+        run: |
+          (cd release-assets && sha256sum te441-* > SDK_SHA256SUMS.txt)
+          cat release-assets/SDK_SHA256SUMS.txt
+
+      - name: Create or update Draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file .github/RELEASE_TEMPLATE.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --draft \
+              --title "TE441 ${TAG}" \
+              --notes-file .github/RELEASE_TEMPLATE.md
+          fi

@@ -1,0 +1,20 @@
+# Auto-detect text files and normalize to LF in the repository
+* text=auto eol=lf
+
+# Explicit text source & documentation types
+*.c     text eol=lf
+*.h     text eol=lf
+*.txt   text eol=lf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.cff   text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+LICENSE text eol=lf
+
+# Binary ephemeris & archive files — never alter bytes or line endings
+*.bin binary
+*.eph binary
+*.zip binary
+*.gz  binary

@@ -1,0 +1,41 @@
+cff-version: 1.2.0
+title: "TE441: Compact Standalone ISO C17 Solar System Ephemerides"
+message: "If you use TE441 in your software or research, please cite it using this metadata."
+type: software
+authors:
+  - given-names: Todd
+    family-names: Carnes
+repository-code: "https://github.com/toddcarnes/TE441"
+url: "https://github.com/toddcarnes/TE441"
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-05"
+keywords:
+  - astronomy
+  - ephemeris
+  - de441
+  - jpl
+  - astrodynamics
+  - celestial-mechanics
+  - solar-system
+  - chebyshev
+  - poisson-series
+  - c17
+references:
+  - type: article
+    title: "The JPL Planetary and Lunar Ephemerides DE440 and DE441"
+    authors:
+      - given-names: Ryan S.
+        family-names: Park
+      - given-names: William M.
+        family-names: Folkner
+      - given-names: James G.
+        family-names: Williams
+      - given-names: Dale H.
+        family-names: Boggs
+    journal: "The Astronomical Journal"
+    volume: 161
+    issue: 3
+    start: 105
+    year: 2021
+    doi: "10.3847/1538-3881/abd414"

@@ -1,0 +1,34 @@
+# Build directories & compiled binaries
+build/
+out/
+dist/
+stage/
+*.exe
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.so
+*.dylib
+*.pdb
+*.ilk
+*.exp
+
+# Official JPL DE ephemeris files (download separately from JPL SSD/NAIF)
+*.eph
+*.441
+!data/TE441p.bin
+
+# Large generated ephemeris binaries (distributed via GitHub Releases; see data/SHA256SUMS.txt)
+data/TE441c.bin
+data/Chebyshev/
+data/Poisson/
+
+# Editors / IDEs / OS clutter
+.vscode/
+.vs/
+.idea/
+CMakeUserPresets.json
+.DS_Store
+Thumbs.db

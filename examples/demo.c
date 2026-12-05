@@ -1,0 +1,121 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 Todd Carnes
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+#include "te441.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define RAD_TO_ARCSEC 206264.806247096355
+
+static void print_summary(TeEph *eph, const char *label, double jed) {
+    printf("=== %s [%s, %s] ===\n",
+           label, te_file_kind_name(eph->info.kind),
+           eph->info.in_memory ? "RAM" : "STREAM");
+    printf("  Span      : JED %.2f to %.2f (TDB)\n", eph->info.t_start, eph->info.t_end);
+    printf("  Constants : %zu (AU=%.15g, EMRAT=%.16f)\n",
+           te_const_count(eph), eph->info.au_km, eph->info.emrat);
+
+    for (int b = 0; b <= 14; ++b) {
+        TeBodyId id = (TeBodyId)b;
+        if (!te_has_body(eph, id)) continue;
+        if (id == TE_BODY_NUTATION) {
+            double nut[2], rate[2];
+            if (te_eval_nutation(eph, jed, nut, rate) == 0) {
+                printf("  %-14s: dpsi=%+.6f\"  deps=%+.6f\"\n",
+                       te_body_name(id), nut[0] * RAD_TO_ARCSEC, nut[1] * RAD_TO_ARCSEC);
+            }
+        } else if (id == TE_BODY_LIBRATION) {
+            double eul[3], rate[3];
+            if (te_eval_libration(eph, jed, eul, rate) == 0) {
+                printf("  %-14s: phi=%+.8f  theta=%+.8f  psi=%+.6f rad\n",
+                       te_body_name(id), eul[0], eul[1], eul[2]);
+            }
+        } else {
+            double p[3], v[3];
+            if (te_eval_body(eph, id, jed, p, v) == 0) {
+                printf("  %-14s: pos=(%15.3f, %15.3f, %15.3f) km\n",
+                       te_body_name(id), p[0], p[1], p[2]);
+            }
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "Usage: te441_demo <ephem_file> [reference_file] [jed]\n");
+        return 1;
+    }
+
+    const char *path1 = argv[1];
+    const char *path2 = (argc >= 3) ? argv[2] : NULL;
+    double jed = (argc >= 4) ? strtod(argv[3], NULL) : 2451545.0;
+
+    TeEph e1;
+    if (te_open(path1, TE_LOAD_AUTO, &e1) != 0) {
+        fprintf(stderr, "Failed to open %s\n", path1);
+        return 1;
+    }
+    print_summary(&e1, path1, jed);
+
+    if (path2) {
+        TeEph e2;
+        if (te_open(path2, TE_LOAD_AUTO, &e2) != 0) {
+            fprintf(stderr, "Failed to open %s\n", path2);
+            te_close(&e1);
+            return 1;
+        }
+        printf("\n=== Comparison at JED %.2f: %s vs %s ===\n", jed, path1, path2);
+        for (int b = 0; b <= 14; ++b) {
+            TeBodyId id = (TeBodyId)b;
+            if (!te_has_body(&e1, id) || !te_has_body(&e2, id)) continue;
+            if (id == TE_BODY_NUTATION) {
+                double a[2], b2[2];
+                te_eval_nutation(&e1, jed, a, NULL);
+                te_eval_nutation(&e2, jed, b2, NULL);
+                printf("  %-14s: delta = %.6f\"\n",
+                       te_body_name(id), hypot(a[0] - b2[0], a[1] - b2[1]) * RAD_TO_ARCSEC);
+            } else if (id == TE_BODY_LIBRATION) {
+                double a[3], b2[3];
+                te_eval_libration(&e1, jed, a, NULL);
+                te_eval_libration(&e2, jed, b2, NULL);
+                double d = sqrt((a[0]-b2[0])*(a[0]-b2[0]) + (a[1]-b2[1])*(a[1]-b2[1]) + (a[2]-b2[2])*(a[2]-b2[2])) * RAD_TO_ARCSEC;
+                printf("  %-14s: delta = %.6f\"\n", te_body_name(id), d);
+            } else {
+                double p1[3], p2[3];
+                te_eval_body(&e1, id, jed, p1, NULL);
+                te_eval_body(&e2, id, jed, p2, NULL);
+                double dp = sqrt((p1[0]-p2[0])*(p1[0]-p2[0]) + (p1[1]-p2[1])*(p1[1]-p2[1]) + (p1[2]-p2[2])*(p1[2]-p2[2]));
+                printf("  %-14s: delta_pos = %.6f km\n", te_body_name(id), dp);
+            }
+        }
+        te_close(&e2);
+    }
+
+    te_close(&e1);
+    return 0;
+}

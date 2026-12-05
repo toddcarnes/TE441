@@ -1,0 +1,166 @@
+cmake_minimum_required(VERSION 3.16)
+project(te441 VERSION 1.0.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(TE441_IS_TOP_LEVEL ON)
+else()
+    set(TE441_IS_TOP_LEVEL OFF)
+endif()
+
+option(TE441_BUILD_EXAMPLES     "Build example CLI programs"               ${TE441_IS_TOP_LEVEL})
+option(TE441_BUILD_TESTS        "Build CTest verification suite"           ${TE441_IS_TOP_LEVEL})
+option(TE441_BUILD_TOOLS        "Build TE441 bundle packing tool"          OFF)
+option(TE441_BUILD_GENERATORS   "Build all 27 DE441 ephemeris generators"  OFF)
+option(TE441_WARNINGS_AS_ERRORS "Treat compiler warnings as errors"        OFF)
+
+function(te441_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /D_CRT_SECURE_NO_WARNINGS)
+        if(TE441_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+        if(TE441_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
+    endif()
+endfunction()
+
+# ---- Core universal ephemeris reader library ----
+add_library(te441 STATIC
+    src/te441.c
+)
+add_library(te441::te441 ALIAS te441)
+target_include_directories(te441 PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+te441_apply_warnings(te441)
+if(NOT MSVC)
+    target_link_libraries(te441 PUBLIC m)
+endif()
+
+# ---- Standalone compiled DE441 645-constant library ----
+add_library(de441_constants STATIC
+    src/de441_constants.c
+)
+add_library(te441::de441_constants ALIAS de441_constants)
+target_include_directories(de441_constants PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+te441_apply_warnings(de441_constants)
+
+# ---- Example CLI ----
+if(TE441_BUILD_EXAMPLES)
+    add_executable(te441_demo examples/demo.c)
+    target_link_libraries(te441_demo PRIVATE te441)
+    te441_apply_warnings(te441_demo)
+endif()
+
+# ---- CTest verification suite ----
+if(TE441_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_te441.c")
+    enable_testing()
+    add_executable(test_te441 tests/test_te441.c)
+    target_link_libraries(test_te441 PRIVATE te441 de441_constants)
+    te441_apply_warnings(test_te441)
+    add_test(NAME te441_suite COMMAND test_te441 "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+# ---- Optional bundle packer tool ----
+if((TE441_BUILD_TOOLS OR TE441_BUILD_GENERATORS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_te441.c")
+    add_executable(pack_te441 tools/pack_te441.c)
+    te441_apply_warnings(pack_te441)
+endif()
+
+# ---- Optional full suite of 27 DE441 generators (outputs to data/) ----
+if(TE441_BUILD_GENERATORS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators")
+    find_package(OpenMP)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/Chebyshev")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/Poisson")
+
+    set(TE441_GENERATOR_SOURCES
+        tools/generators/build_de441_constants.c
+        tools/generators/build_mercury_cheb.c
+        tools/generators/build_mercury_poisson.c
+        tools/generators/build_venus_cheb.c
+        tools/generators/build_venus_poisson.c
+        tools/generators/build_emb_cheb.c
+        tools/generators/build_emb_poisson.c
+        tools/generators/build_mars_cheb.c
+        tools/generators/build_mars_poisson.c
+        tools/generators/build_jupiter_cheb.c
+        tools/generators/build_jupiter_poisson.c
+        tools/generators/build_saturn_cheb.c
+        tools/generators/build_saturn_poisson.c
+        tools/generators/build_uranus_cheb.c
+        tools/generators/build_uranus_poisson.c
+        tools/generators/build_neptune_cheb.c
+        tools/generators/build_neptune_poisson.c
+        tools/generators/build_pluto_cheb.c
+        tools/generators/build_pluto_poisson.c
+        tools/generators/build_moon_cheb.c
+        tools/generators/build_moon_poisson.c
+        tools/generators/build_sun_cheb.c
+        tools/generators/gen_sun_poisson.c
+        tools/generators/build_nutation_cheb.c
+        tools/generators/build_nutation_poisson.c
+        tools/generators/build_libration_cheb.c
+        tools/generators/build_libration_poisson.c
+    )
+
+    foreach(gen_src ${TE441_GENERATOR_SOURCES})
+        get_filename_component(gen_name "${gen_src}" NAME_WE)
+        add_executable(${gen_name} "${gen_src}")
+        te441_apply_warnings(${gen_name})
+        if(NOT MSVC)
+            target_link_libraries(${gen_name} PRIVATE m)
+        endif()
+        if(OpenMP_C_FOUND)
+            target_link_libraries(${gen_name} PRIVATE OpenMP::OpenMP_C)
+        endif()
+    endforeach()
+endif()
+
+# ---- Install rules (used by `cmake --install` and GitHub Release SDK bundles) ----
+include(GNUInstallDirs)
+
+install(TARGETS te441 de441_constants
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(FILES
+    include/te441.h
+    include/de441_constants.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+if(TARGET te441_demo)
+    install(TARGETS te441_demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+if(TARGET pack_te441)
+    install(TARGETS pack_te441 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+install(FILES
+    data/TE441p.bin
+    data/SHA256SUMS.txt
+    DESTINATION data
+)
+install(FILES
+    README.md
+    LICENSE
+    DESTINATION .
+)
+install(FILES
+    docs/FORMAT.md
+    docs/BENCHMARKS.md
+    DESTINATION docs
+)

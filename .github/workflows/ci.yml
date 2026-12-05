@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: gcc
+          - os: ubuntu-latest
+            cc: clang
+          - os: macos-latest
+            cc: clang
+          - os: windows-latest
+            cc: cl
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        shell: bash
+        env:
+          CC: ${{ matrix.cc }}
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DTE441_BUILD_EXAMPLES=ON
+          -DTE441_BUILD_TESTS=ON
+          -DTE441_BUILD_TOOLS=ON
+          -DTE441_BUILD_GENERATORS=ON
+          -DTE441_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Run CTest suite
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Smoke-test CLI demo on TE441p.bin
+        shell: bash
+        run: |
+          if [ -x build/Release/te441_demo.exe ]; then
+            ./build/Release/te441_demo.exe data/TE441p.bin
+          else
+            ./build/te441_demo data/TE441p.bin
+          fi
