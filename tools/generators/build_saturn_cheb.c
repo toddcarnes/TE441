@@ -376,7 +376,7 @@ int main(int argc, char **argv) {
         double *c = build_fit_table(&r, bd, nc, &nb);
         if (!c) continue;
 
-        double rms_km, max_km, rms_as, max_as, rms_v, max_v, wj;
+        double rms_km = 0.0, max_km = 0.0, rms_as = 0.0, max_as = 0.0, rms_v = 0.0, max_v = 0.0, wj = 0.0;
         if (verify_fit(&r, c, nb, bd, nc, 20000, &rms_km, &max_km, &rms_as, &max_as, &rms_v, &max_v, &wj) != 0) {
             free(c);
             continue;
@@ -434,7 +434,7 @@ int main(int argc, char **argv) {
            out_path, total_bytes, (double)total_bytes / 1024.0, (double)total_bytes / (1024.0 * 1024.0),
            best_blocks, best_days, best_coeff, best_coeff - 1u);
 
-    double rms_km, max_km, rms_as, max_as, rms_v, max_v, wj;
+    double rms_km = 0.0, max_km = 0.0, rms_as = 0.0, max_as = 0.0, rms_v = 0.0, max_v = 0.0, wj = 0.0;
     verify_fit(&r, best_coeffs, best_blocks, best_days, best_coeff, VERIFY_EPOCHS,
                &rms_km, &max_km, &rms_as, &max_as, &rms_v, &max_v, &wj);
     printf("\nVerified %u epochs vs %s:\n", VERIFY_EPOCHS, eph_path);
