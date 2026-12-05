@@ -194,7 +194,6 @@ int main(int argc, char **argv) {
     double best_bd = 0.0;
     int best_nc = 0;
     size_t best_bytes = (size_t)-1;
-    double best_max_as = 1e30;
 
     printf("Sweeping Nutation Chebyshev (target Max < %.4f\" on %d epochs)...\n",
            TARGET_MAX_AS, SWEEP_EPOCHS);
@@ -249,7 +248,7 @@ int main(int argc, char **argv) {
                         if (err > max2) max2 = err;
                     }
                     if (max2 < TARGET_MAX_AS && sz2 < best_bytes) {
-                        best_bytes = sz2; best_bd = bd; best_nc = nc_try; best_max_as = max2;
+                        best_bytes = sz2; best_bd = bd; best_nc = nc_try;
                         printf("  NEW BEST: bd=%5.1f d, nc=%2d -> %7.2f MB, sweep Max=%.6f\"\n",
                                bd, nc_try, (double)sz2 / (1024.0 * 1024.0), max2);
                     }

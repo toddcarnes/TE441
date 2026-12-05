@@ -33,7 +33,12 @@
  */
 
 #if !defined(_WIN32)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
+#endif
 #endif
 
 #include "te441.h"
@@ -196,6 +201,10 @@ typedef struct TeEphInternal {
 } TeEphInternal;
 
 /* ---- Portable 64-bit seek/tell ---- */
+static int alloc_overflows(size_t count, size_t elem_size) {
+  return elem_size != 0u && count > SIZE_MAX / elem_size;
+}
+
 static int seek64(FILE *fp, int64_t off, int origin) {
 #if defined(_WIN32)
   return _fseeki64(fp, off, origin);
@@ -317,7 +326,8 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
     }
     int nc = (me->fmt == TE_FMT_CHEB_2D) ? 2 : 3;
     size_t per_blk = (size_t)nc * (size_t)h.n_coeff;
-    if ((size_t)h.n_blocks > SIZE_MAX / per_blk / sizeof(double))
+    if (alloc_overflows((size_t)h.n_blocks, per_blk) ||
+        alloc_overflows((size_t)h.n_blocks * per_blk, sizeof(double)))
       return -3;
     uint64_t need_bytes = (uint64_t)sizeof(h) + (uint64_t)h.n_blocks *
                                                     (uint64_t)per_blk *
@@ -358,8 +368,8 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
         !isfinite(h.t_mid) || !isfinite(h.t_half_yr) || h.t_end < h.t_start ||
         h.t_half_yr <= 0.0)
       return -2;
-    if ((size_t)h.n_freqs > SIZE_MAX / sizeof(EquinPoisFreq) ||
-        (size_t)h.n_cols > SIZE_MAX / sizeof(double) / 6u)
+    if (alloc_overflows((size_t)h.n_freqs, sizeof(EquinPoisFreq)) ||
+        alloc_overflows((size_t)h.n_cols, 6u * sizeof(double)))
       return -3;
     if (h.n_freqs > 0) {
       s->freqs =
@@ -399,10 +409,10 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
         !isfinite(h.t_end) || !isfinite(h.t_mid) || !isfinite(h.t_half_yr) ||
         h.t_end < h.t_start || h.t_half_yr <= 0.0)
       return -2;
-    if ((size_t)h.n_freqs > SIZE_MAX / sizeof(EquinPoisFreq) ||
-        (size_t)h.n_cols > SIZE_MAX / sizeof(double) / 6u ||
-        (size_t)h.n_sun_freqs > SIZE_MAX / sizeof(EquinPoisFreq) ||
-        (size_t)h.n_sun_cols > SIZE_MAX / sizeof(double) / 3u)
+    if (alloc_overflows((size_t)h.n_freqs, sizeof(EquinPoisFreq)) ||
+        alloc_overflows((size_t)h.n_cols, 6u * sizeof(double)) ||
+        alloc_overflows((size_t)h.n_sun_freqs, sizeof(EquinPoisFreq)) ||
+        alloc_overflows((size_t)h.n_sun_cols, 3u * sizeof(double)))
       return -3;
     if (h.n_freqs > 0) {
       s->freqs =
@@ -460,7 +470,7 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
         !isfinite(h.time_scale) || h.t_end < h.t_start || h.time_scale <= 0.0)
       return -2;
     uint32_t n = h.n_terms;
-    if ((size_t)n > SIZE_MAX / sizeof(double))
+    if (alloc_overflows((size_t)n, sizeof(double)))
       return -3;
     for (int a = 0; a < 3; ++a) {
       double meta[2];
@@ -506,7 +516,7 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
                         : ((me->fmt == TE_FMT_POIS_LIBR) ? 6u : 5u);
     int n_comp = (me->fmt == TE_FMT_POIS_NUT) ? 2 : 3;
     size_t ap_cnt = (size_t)n_ap * ((size_t)h.arg_poly_deg + 1u);
-    if ((size_t)h.n_cols > SIZE_MAX / sizeof(double) / (size_t)n_comp)
+    if (alloc_overflows((size_t)h.n_cols, (size_t)n_comp * sizeof(double)))
       return -3;
     size_t c_cnt = (size_t)n_comp * (size_t)h.n_cols;
 
@@ -521,7 +531,7 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
       return -2;
 
     if (me->fmt == TE_FMT_POIS_NUT) {
-      if ((size_t)h.n_terms > SIZE_MAX / sizeof(NutPoisTerm))
+      if (alloc_overflows((size_t)h.n_terms, sizeof(NutPoisTerm)))
         return -3;
       if (h.n_terms > 0) {
         s->nut_terms =
@@ -539,7 +549,7 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
         }
       }
     } else {
-      if ((size_t)h.n_terms > SIZE_MAX / sizeof(MoonLibrTerm))
+      if (alloc_overflows((size_t)h.n_terms, sizeof(MoonLibrTerm)))
         return -3;
       if (h.n_terms > 0) {
         s->ml_terms =
