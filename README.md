@@ -52,7 +52,7 @@ All variants share the exact same C17 API (`te441.h`), so you can prototype with
 | `7` | **Neptune** (SSB bary) | `neptune.bin` (`NEPTCHEB`) | `903.3 KB` | `2,141 × 5,120 d`, `nc=18` | `0.157 km` / `0.825 km` | `1.23e-9°` (`0.000004"`) / `8.08e-9°` (`0.000029"`) | `2.18e-8 km/s` |
 | `8` | **Pluto** (SSB bary) | `pluto.bin` (`PLUTCHEB`) | `821.0 KB` | `1,946 × 5,632 d`, `nc=18` | `0.111 km` / `0.815 km` | `8.33e-10°` (`0.000003"`) / `7.73e-9°` (`0.000028"`) | `1.43e-8 km/s` |
 | `9` | **Moon** (Geocentric) | `moon.bin` (`MOONCHEB`) | `181.13 MB` | `304,373 × 36 d`, `nc=26` | `0.139 km` / `0.759 km` | `1.48e-5°` (`0.053301"`) / `1.16e-4°` (`0.417032"`) | `4.04e-6 km/s` |
-| `10` | **Sun** (SSB) | `sun.bin` (`SUNCHEB\0`) | `18.61 MB` | `42,803 × 256 d`, `nc=19` | `0.325 km` / `0.830 km` | `1.24e-7°` (`0.00045"`) / `3.18e-7°` (`0.00114"`) at 1 AU\* | `8.93e-7 km/s` |
+| `10` | **Sun** (SSB) | `sun.bin` (`SUN_CHEB`) | `18.61 MB` | `42,803 × 256 d`, `nc=19` | `0.325 km` / `0.830 km` | `1.24e-7°` (`0.00045"`) / `3.18e-7°` (`0.00114"`) at 1 AU\* | `8.93e-7 km/s` |
 | `11` | **Earth Nutations** | `nutation.bin` (`NUT_CHEB`) | `111.46 MB` | `456,559 × 24 d`, `nc=16` | *(angles: Δψ, Δε)* | `2.02e-8°` (`0.073 mas`) / `1.11e-7°` (`0.399 mas`) | `2.05e-9 "/s` |
 | `12` | **Lunar Librations** | `libration.bin` (`LIBRCHEB`) | `172.42 MB` | `342,419 × 32 d`, `nc=22` | *(~`0.9 cm` / `6.5 cm` lunar surface)* | `3.05e-7°` (`1.10 mas`) / `2.14e-6°` (`7.69 mas`) | `3.14e-8 "/s` |
 | — | **Combined Bundle** | **`TE441c.bin`** (`TE441C\0\0`) | **`670.09 MB`** | All 13 series + 645 constants | **All 11 native bodies `< 1.0 km` Max** | **Sub-mas planets; `0.40 mas` nut; `7.69 mas` libr** | — |
@@ -71,7 +71,7 @@ All variants share the exact same C17 API (`te441.h`), so you can prototype with
 | `7` | **Neptune** (SSB bary) | `neptune_poisson.bin` (`NEPTPOIS`) | `29.2 KB` | SSB equin `deg=5` (`143`f / `574` cols) | `13,474.3 km` / `52,336.1 km` | `1.60e-4°` (`0.576"`) / `6.71e-4°` (`2.417"`) | `1.15e-4 km/s` |
 | `8` | **Pluto** (SSB bary) | `pluto_poisson.bin` (`PLUTPOIS`) | `112.2 KB` | SSB equin `deg=5` (`538`f / `2,212` cols) | `18,939.7 km` / `82,364.8 km` | `1.73e-4°` (`0.621"`) / `9.61e-4°` (`3.460"`) | `3.02e-4 km/s` |
 | `9` | **Moon** (Geocentric) | `moon_poisson.bin` (`MOONPOIS`) | `80.2 KB` | Ecliptic-of-date Delaunay `arg_deg=12` (`718` terms) | `1.374 km` / `11.515 km` | `1.99e-4°` (`0.716"`) / `1.82e-3°` (`6.545"`) | `4.84e-6 km/s` |
-| `10` | **Sun** (SSB) | `sun_poisson.bin` (`SUNPOISN`) | `4.6 KB` | 3-axis Cartesian harmonics (`64` terms/axis) | `853.5 km` / `5,190.5 km` | `3.27e-4°` (`1.18"`) / `1.99e-3°` (`7.16"`) at 1 AU\* | `2.01e-5 km/s` |
+| `10` | **Sun** (SSB) | `sun_poisson.bin` (`SUN_POIS`) | `4.6 KB` | 3-axis Cartesian harmonics (`64` terms/axis) | `853.5 km` / `5,190.5 km` | `3.27e-4°` (`1.18"`) / `1.99e-3°` (`7.16"`) at 1 AU\* | `2.01e-5 km/s` |
 | `11` | **Earth Nutations** | `nutation_poisson.bin` (`NUT_POIS`) | `5.1 KB` | IAU 1980 Delaunay `arg_deg=3` (`67` terms) | *(angles: Δψ, Δε)* | `2.42e-6°` (`0.0087"`) / `7.61e-6°` (`0.0274"`) | `7.19e-9 "/s` |
 | `12` | **Lunar Librations** | `libration_poisson.bin` (`LIBRPOIS`) | `68.2 KB` | Delaunay + Chandler wobble `arg_deg=12` (`379` terms) | *(~`6.1 m` / `32 m` lunar surface)* | `2.02e-4°` (`0.7279"`) / `1.06e-3°` (`3.8332"`) | `2.02e-6 "/s` |
 | — | **Combined Bundle** | **`TE441p.bin`** (`TE441P\0\0`) | **`905.75 KB`** | All 13 series + 645 constants | **All analytical velocities** | **All planets, Moon, nut & libr `< 1.0"` (`< 2.8e-4°`) RMS** | — |

@@ -261,7 +261,7 @@ int main(int argc, char **argv) {
         {  7u, TE_FMT_CHEB_3D, "NEPTCHEB", "Chebyshev/neptune.bin"   },
         {  8u, TE_FMT_CHEB_3D, "PLUTCHEB", "Chebyshev/pluto.bin"     },
         {  9u, TE_FMT_CHEB_3D, "MOONCHEB", "Chebyshev/moon.bin"      },
-        { 10u, TE_FMT_CHEB_3D, {'S','U','N','C','H','E','B','\0','\0'}, "Chebyshev/sun.bin" },
+        { 10u, TE_FMT_CHEB_3D, "SUN_CHEB", "Chebyshev/sun.bin"       },
         { 11u, TE_FMT_CHEB_2D, "NUT_CHEB", "Chebyshev/nutation.bin"  },
         { 12u, TE_FMT_CHEB_3D, "LIBRCHEB", "Chebyshev/libration.bin" }
     };
@@ -277,7 +277,7 @@ int main(int argc, char **argv) {
         {  7u, TE_FMT_POIS_OUTER, "NEPTPOIS", "Poisson/neptune_poisson.bin"   },
         {  8u, TE_FMT_POIS_OUTER, "PLUTPOIS", "Poisson/pluto_poisson.bin"     },
         {  9u, TE_FMT_POIS_MOON,  "MOONPOIS", "Poisson/moon_poisson.bin"      },
-        { 10u, TE_FMT_POIS_SUN,   "SUNPOISN", "Poisson/sun_poisson.bin"       },
+        { 10u, TE_FMT_POIS_SUN,   "SUN_POIS", "Poisson/sun_poisson.bin"       },
         { 11u, TE_FMT_POIS_NUT,   "NUT_POIS", "Poisson/nutation_poisson.bin"  },
         { 12u, TE_FMT_POIS_LIBR,  "LIBRPOIS", "Poisson/libration_poisson.bin" }
     };

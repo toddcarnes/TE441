@@ -79,7 +79,7 @@
 #define VERIFY_EPOCHS   50000
 
 typedef struct {
-    char     magic[8];     /* "SUNPOISN" */
+    char     magic[8];     /* "SUN_POIS" */
     uint32_t version;      /* 1 */
     uint32_t n_terms;      /* Harmonics per axis */
     uint32_t reserved;     /* 0 */
@@ -605,7 +605,7 @@ int main(int argc, char **argv) {
 
     SunPoissonHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, "SUNPOISN", 8);
+    memcpy(hdr.magic, "SUN_POIS", 8);
     hdr.version    = 1u;
     hdr.n_terms    = (uint32_t)n_terms;
     hdr.reserved   = 0u;

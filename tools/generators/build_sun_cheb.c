@@ -85,7 +85,7 @@ static const FitCandidate CANDIDATES[] = {
 };
 
 typedef struct {
-    char     magic[8];   /* "SUNCHEB" */
+    char     magic[8];   /* "SUN_CHEB" */
     uint32_t version;    /* 1 */
     uint32_t n_blocks;   /* Number of Chebyshev time blocks */
     uint32_t n_coeff;    /* Number of Chebyshev coefficients per axis */
@@ -336,7 +336,7 @@ static int write_sun_bin(const char *out_path, De441Reader *r, const double *coe
                          uint32_t n_blocks, uint32_t n_coeff, double block_days) {
     SunChebHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, "SUNCHEB", 8);
+    memcpy(hdr.magic, "SUN_CHEB", 8);
     hdr.version    = 1;
     hdr.n_blocks   = n_blocks;
     hdr.n_coeff    = n_coeff;

@@ -29,7 +29,7 @@ The combined bundle is a **body-major indexed container** that embeds each serie
 ## 2. Standalone Payload Formats (Auto-Detected by 8-Byte Magic)
 
 ### A. Segmented Chebyshev (`48`-byte header)
-- **Magics:** `"MERCCHEB"`, `"VENUCHEB"`, `"EMB_CHEB"`, `"MARSCHEB"`, `"JUPTCHEB"`, `"SATRCHEB"`, `"URANCHEB"`, `"NEPTCHEB"`, `"PLUTCHEB"`, `"MOONCHEB"`, `"SUNCHEB\0"`, `"NUT_CHEB"` (2 components), `"LIBRCHEB"`.
+- **Magics:** `"MERCCHEB"`, `"VENUCHEB"`, `"EMB_CHEB"`, `"MARSCHEB"`, `"JUPTCHEB"`, `"SATRCHEB"`, `"URANCHEB"`, `"NEPTCHEB"`, `"PLUTCHEB"`, `"MOONCHEB"`, `"SUN_CHEB"`, `"NUT_CHEB"` (2 components), `"LIBRCHEB"`.
 - **Header (`48` bytes):** `magic[8]`, `version` (`1`), `n_blocks`, `n_coeff`, `reserved` (`0`), `t_start`, `t_end`, `block_days`.
 - **Payload:** Flat row-major `double[n_blocks][n_comp][n_coeff]` (`n_comp = 2` for Nutation, `3` for all others). Each block spans `[t0, min(t0 + block_days, t_end)]` mapped to `x in [-1, 1]`. Analytical derivative scaled by `2.0 / ((t1 - t0) * 86400.0)` gives `km/s` or `rad/s`.
 
@@ -44,7 +44,7 @@ The combined bundle is a **body-major indexed container** that embeds each serie
 - **Payload:** Planet heliocentric equinoctial table (`EquinPoisFreq[n_freqs]` + `double[6][n_cols]`) followed by embedded Sun SSB ICRF Cartesian table (`EquinPoisFreq[n_sun_freqs]` + `double[3][n_sun_cols]`). State is `r_SSB = r_helio + r_Sun_SSB`.
 
 ### D. Sun SSB Harmonic Poisson (`56`-byte header)
-- **Magic:** `"SUNPOISN"`.
+- **Magic:** `"SUN_POIS"`.
 - **Header (`56` bytes):** `magic[8]`, `version` (`1`), `n_terms`, `reserved`, `reserved2`, `t_start`, `t_end`, `t_ref`, `time_scale` (`86400.0`).
 - **Payload:** For each axis `X, Y, Z`: `{ c0, c1 }`, `omega[n_terms]`, `cos_coeff[n_terms]`, `sin_coeff[n_terms]`.
 
