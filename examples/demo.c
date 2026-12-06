@@ -24,6 +24,20 @@
  * SOFTWARE.
  */
 
+/*
+ * demo.c
+ * ======
+ * Minimal command-line example demonstrating the universal `te441` reader API.
+ *
+ * Usage:
+ *   te441_demo <ephem_file> [reference_file] [jed]
+ *
+ * Opens any supported ephemeris file (TE441p.bin, TE441c.bin, official JPL
+ * DE441.eph, or any standalone per-body .bin), prints a summary of every
+ * mounted target at `jed` (default: J2000.0 = 2451545.0 TDB), and optionally
+ * compares every shared target against a second reference ephemeris file.
+ */
+
 #include "te441.h"
 
 #include <math.h>
@@ -32,6 +46,7 @@
 
 #define RAD_TO_ARCSEC 206264.806247096355
 
+/* Print file metadata and evaluate every mounted target (0..14) at `jed`. */
 static void print_summary(TeEph *eph, const char *label, double jed) {
     printf("=== %s [%s, %s] ===\n",
            label, te_file_kind_name(eph->info.kind),
@@ -75,6 +90,7 @@ int main(int argc, char **argv) {
     const char *path2 = (argc >= 3) ? argv[2] : NULL;
     double jed = (argc >= 4) ? strtod(argv[3], NULL) : 2451545.0;
 
+    /* Open primary ephemeris (TE_LOAD_AUTO uses RAM for <= 64 MB, streams larger files) */
     TeEph e1;
     if (te_open(path1, TE_LOAD_AUTO, &e1) != 0) {
         fprintf(stderr, "Failed to open %s\n", path1);
@@ -82,6 +98,7 @@ int main(int argc, char **argv) {
     }
     print_summary(&e1, path1, jed);
 
+    /* Optional side-by-side comparison against a second ephemeris (e.g. DE441.eph) */
     if (path2) {
         TeEph e2;
         if (te_open(path2, TE_LOAD_AUTO, &e2) != 0) {

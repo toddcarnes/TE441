@@ -92,6 +92,7 @@ typedef struct {
 
 _Static_assert(sizeof(SunPoissonHeader) == 56, "SunPoissonHeader must be 56 bytes");
 
+/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
 static int seek64(FILE *fp, int64_t offset, int origin) {
 #if defined(_WIN32)
     return _fseeki64(fp, offset, origin);
@@ -100,6 +101,7 @@ static int seek64(FILE *fp, int64_t offset, int origin) {
 #endif
 }
 
+/* Recursively create parent directories of the output path if missing. */
 static void ensure_parent_dir(const char *path) {
     char buf[1024];
     snprintf(buf, sizeof(buf), "%s", path);
@@ -118,6 +120,7 @@ static void ensure_parent_dir(const char *path) {
     }
 }
 
+/* Evaluate one body or series from an already-loaded 32-day JPL DE441 record. */
 static void eval_de441_sun(const double *rec, const int32_t ipt[3],
                            double granule, double jed,
                            double pos[3], double vel[3]) {
@@ -155,6 +158,7 @@ static void eval_de441_sun(const double *rec, const int32_t ipt[3],
     }
 }
 
+/* In-place Cooley-Tukey radix-2 FFT for empirical residual spectral analysis. */
 static void fft_radix2(int n, double *re, double *im) {
     for (int i = 1, j = 0; i < n; ++i) {
         int bit = n >> 1;
@@ -201,6 +205,7 @@ static double hann_power(int n, double t0, double dt, const double *w_res, doubl
     return sr * sr + si * si;
 }
 
+/* Solve a symmetric linear least-squares normal system via Gaussian elimination with pivoting. */
 static int solve_linear_system(int m, const double *ATA, const double *ATb,
                                double *x, double reg) {
     double *aug = (double *)calloc((size_t)m * (size_t)(m + 1), sizeof(double));
@@ -256,6 +261,7 @@ static int solve_linear_system(int m, const double *ATA, const double *ATb,
     return 0;
 }
 
+/* Assemble and solve the ridge-regularized multi-target normal equations (X^T X + alpha*I) C = X^T Y. */
 static int fit_least_squares(int n, const double *tau, const double *y,
                              int n_terms, const double *omega,
                              double *c0, double *c1, double *ak, double *bk) {
@@ -326,6 +332,7 @@ static int fit_least_squares(int n, const double *tau, const double *y,
     return rc;
 }
 
+/* Evaluate current model residuals across all training samples for spectral peak hunting. */
 static void compute_residual(int n, const double *tau, const double *y,
                              int n_terms, const double *omega,
                              double c0, double c1,
@@ -355,6 +362,7 @@ static void compute_residual(int n, const double *tau, const double *y,
     free(cc); free(ss); free(dc); free(ds);
 }
 
+/* Continuous golden-section search refining a discrete spectral peak frequency to sub-bin precision. */
 static double golden_refine_freq(int n, double t0, double dt, const double *w_sig,
                                  double center_w, double half_span,
                                  double w_min, double w_max,
@@ -390,6 +398,7 @@ static double golden_refine_freq(int n, double t0, double dt, const double *w_si
     return 0.5 * (lo + hi);
 }
 
+/* Iteratively extract harmonics per Cartesian axis via FFT + NAFF + joint least-squares relaxation. */
 static void extract_axis_model(int n, const double *tau, const double *y,
                                const double *hann, int n_terms,
                                double *omega, double *c0, double *c1,

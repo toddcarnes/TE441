@@ -69,37 +69,51 @@ _Static_assert(sizeof(TeConstEntry) == 16, "TeConstEntry must be 16 bytes");
 #define TWO_PI (2.0 * M_PI)
 #define DEG_TO_RAD (M_PI / 180.0)
 
-/* Precomputed IAU 2006 ICRF -> J2000.0 Mean Ecliptic rotation matrix */
+/*
+ * Precomputed IAU 2006 ICRF -> J2000.0 Mean Ecliptic orthogonal rotation matrix
+ * (obliquity eps0 = 84381.406" and frame bias). Evaluators that work in the
+ * J2000 mean ecliptic frame transform back to ICRF via the transpose of this
+ * matrix.
+ */
 static const double ICRF_TO_J2000_ECLIP[3][3] = {
     {9.9999999999999423e-01, -7.0782797441991980e-08, 8.0561489389971497e-08},
     {3.2896444238031943e-08, 9.1748212991456968e-01, 3.9777699944494449e-01},
     {-1.0206949565339592e-07, -3.9777699944493955e-01, 9.1748212991456679e-01}};
 
+/* Internal payload format tags matching the TOC `format_kind` field */
 typedef enum {
   TE_FMT_NONE = 0,
-  TE_FMT_CHEB_3D = 1,
-  TE_FMT_CHEB_2D = 2,
-  TE_FMT_POIS_OUTER = 3,
-  TE_FMT_POIS_INNER = 4,
-  TE_FMT_POIS_SUN = 5,
-  TE_FMT_POIS_MOON = 6,
-  TE_FMT_POIS_NUT = 7,
-  TE_FMT_POIS_LIBR = 8
+  TE_FMT_CHEB_3D = 1,    /* Segmented 3-component Chebyshev (planets, Moon, Sun, Libration) */
+  TE_FMT_CHEB_2D = 2,    /* Segmented 2-component Chebyshev (Earth Nutation dpsi, deps) */
+  TE_FMT_POIS_OUTER = 3, /* SSB equinoctial Poisson series (Jupiter..Pluto) */
+  TE_FMT_POIS_INNER = 4, /* Heliocentric equinoctial Poisson + Sun reflex (Mercury..Mars) */
+  TE_FMT_POIS_SUN = 5,   /* 3-axis Cartesian harmonic series (Sun SSB) */
+  TE_FMT_POIS_MOON = 6,  /* Ecliptic-of-date nonlinear Delaunay Poisson (Moon Geo) */
+  TE_FMT_POIS_NUT = 7,   /* IAU 1980 Delaunay Poisson (Earth Nutation) */
+  TE_FMT_POIS_LIBR = 8   /* Nonlinear Delaunay + free-mode Poisson (Lunar Libration) */
 } TeFormatKind;
 
-/* ---- On-disk standalone payload headers & term records ---- */
+/* ---- On-disk standalone payload headers & term records (little-endian) ---- */
+
+/* Header for all 13 Chebyshev payloads (48 bytes). Followed immediately by
+ * `n_blocks * n_comp * n_coeff` IEEE-754 doubles. */
 typedef struct {
   char magic[8];
   uint32_t version, n_blocks, n_coeff, reserved;
   double t_start, t_end, block_days;
 } ChebPayloadHdr;
 
+/* Header for outer-planet SSB equinoctial Poisson payloads (56 bytes).
+ * Followed by EquinPoisFreq[n_freqs] and double[6][n_cols] for (a,lam,k,h,q,p). */
 typedef struct {
   char magic[8];
   uint32_t version, poly_deg, n_freqs, n_cols;
   double t_start, t_end, t_mid, t_half_yr;
 } OuterPoisHdr;
 
+/* Header for inner-planet heliocentric equinoctial Poisson + Sun reflex
+ * payloads (72 bytes). Followed by planet freqs/coeffs, then Sun reflex
+ * EquinPoisFreq[n_sun_freqs] and double[3][n_sun_cols] in ICRF km. */
 typedef struct {
   char magic[8];
   uint32_t version, poly_deg, n_freqs, n_cols;
@@ -107,23 +121,32 @@ typedef struct {
   double t_start, t_end, t_mid, t_half_yr;
 } InnerPoisHdr;
 
+/* Single periodic line in an equinoctial or Sun-reflex Poisson series.
+ * Contributes 2 * (deg + 1) design columns: tau^m * cos(w*t), tau^m * sin(w*t). */
 typedef struct {
   double freq_cy_yr;
   uint32_t deg, reserved;
 } EquinPoisFreq;
 
+/* Header for the Sun SSB 3-axis Cartesian harmonic payload (56 bytes).
+ * Followed by 3 axes, each storing {c0, c1}, omega[n_terms], cos[n_terms], sin[n_terms]. */
 typedef struct {
   char magic[8];
   uint32_t version, n_terms, reserved, reserved2;
   double t_start, t_end, t_ref, time_scale;
 } SunPoisHdr;
 
+/* Shared header for argument-polynomial Poisson payloads: Moon (7 arg polys),
+ * Nutation (5 arg polys), and Lunar Libration (6 arg polys) (64 bytes). */
 typedef struct {
   char magic[8];
   uint32_t version, arg_poly_deg, poly_deg, n_terms, n_cols, reserved;
   double t_start, t_end, t_mid, t_half_yr;
 } ArgPoisHdr;
 
+/* Periodic term for Moon & Libration Poisson: integer multipliers of nonlinear
+ * Delaunay arguments (D, l, l', F, W1) plus an optional linear frequency offset
+ * (e.g., planetary Venus Great Inequality sidebands or lunar Chandler wobble). */
 typedef struct {
   int8_t iD, il, ilp, iF, iW;
   uint8_t deg;
@@ -131,6 +154,8 @@ typedef struct {
   double extra_freq_cy_yr;
 } MoonLibrTerm;
 
+/* Periodic term for Earth Nutation Poisson: integer multipliers of the 5
+ * IAU 1980 Delaunay arguments (l, l', F, D, Omega). */
 typedef struct {
   int8_t il, ilp, iF, iD, iOm;
   uint8_t deg;
@@ -200,11 +225,14 @@ typedef struct TeEphInternal {
   double *jpl_rec_buf;
 } TeEphInternal;
 
-/* ---- Portable 64-bit seek/tell ---- */
+/* ---- Portable 64-bit file I/O & safety helpers ---- */
+
+/* Guard malloc size multiplication against integer overflow on 32/64-bit hosts */
 static int alloc_overflows(size_t count, size_t elem_size) {
   return elem_size != 0u && count > SIZE_MAX / elem_size;
 }
 
+/* 64-bit file seek required for multi-GB JPL DE441.eph (~2.79 GB) */
 static int seek64(FILE *fp, int64_t off, int origin) {
 #if defined(_WIN32)
   return _fseeki64(fp, off, origin);
@@ -221,13 +249,18 @@ static int64_t tell64(FILE *fp) {
 #endif
 }
 
+/* Strip trailing ASCII whitespace from fixed-width JPL constant names */
 static void trim_right(char *s) {
   size_t n = strlen(s);
   while (n > 0 && isspace((unsigned char)s[n - 1]))
     s[--n] = '\0';
 }
 
-/* ---- Standalone magic lookup table ---- */
+/*
+ * Standalone magic lookup table mapping all 26 individual Chebyshev/Poisson
+ * 8-byte file magics to their native DE441 slot (0..12) and payload format.
+ * Each 8-byte magic follows `<4-char body, _-padded> + <CHEB|POIS>`.
+ */
 typedef struct {
   char magic[9];
   TeBodyId body_id;
@@ -273,6 +306,7 @@ static const MagicEntry *find_standalone_magic(const char magic[8]) {
   return NULL;
 }
 
+/* Release all heap buffers owned by one mounted slot and reset to zero */
 static void free_slot(TeSlot *s) {
   free(s->cheb_ram);
   free(s->cheb_cache);
@@ -291,6 +325,11 @@ static void free_slot(TeSlot *s) {
   memset(s, 0, sizeof(*s));
 }
 
+/*
+ * Verify that the sum of polynomial columns (poly_deg + 1) plus 2*(deg + 1)
+ * columns per periodic frequency matches the header's `n_cols` count exactly,
+ * preventing out-of-bounds reads on malformed/truncated files.
+ */
 static int validate_freq_cols(uint32_t poly_deg, uint32_t n_freqs,
                               uint32_t n_cols, const EquinPoisFreq *freqs) {
   uint64_t expected = (uint64_t)poly_deg + 1u;
@@ -305,7 +344,16 @@ static int validate_freq_cols(uint32_t poly_deg, uint32_t n_freqs,
   return (expected == (uint64_t)n_cols) ? 0 : -1;
 }
 
-/* Load one native slot from fp starting at byte_offset */
+/*
+ * Load one native payload (Chebyshev or Poisson) from `fp` starting at
+ * `byte_offset` into slot `s`.
+ *   - For standalone files, `byte_offset` is 0 and `byte_size` is the file size.
+ *   - For combined TE441c/TE441p bundles, `byte_offset`/`byte_size` come from
+ *     the container TOC entry.
+ *   - Poisson payloads are tiny and always loaded into RAM; Chebyshev payloads
+ *     are either preloaded (`load_cheb_in_ram != 0`) or allocate a single-block
+ *     streaming cache (`per_blk` doubles).
+ */
 static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
                             const MagicEntry *me, int load_cheb_in_ram,
                             TeSlot *s) {
@@ -593,7 +641,18 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
   return -2;
 }
 
-/* ---- Detect and mount an official JPL DE binary (DE441.eph / DE4xx) ---- */
+/*
+ * Detect and mount an official JPL binary ephemeris (DE441.eph / DE4xx).
+ *
+ * JPL binary files consist of fixed-length records of `rec_doubles` doubles:
+ *   - Record 0: 3x84-byte title lines, first 400 6-char constant names at byte
+ *     252, span `ss[3]` (t_start, t_end, granule_days) at 2652, `ncon` at 2676,
+ *     `AU` at 2680, `EMRAT` at 2688, `ipt[0..11][3]` at 2696, `denum` at 2840,
+ *     `lpt` (`ipt[12]`, Lunar Librations) at 2844, and overflow constant names
+ *     (400..ncon-1) starting at byte 2856.
+ *   - Record 1: IEEE-754 double values for all `ncon` constants.
+ *   - Records 2..(2 + n_recs - 1): Chebyshev data blocks covering `ss[2]` days.
+ */
 static int try_open_jpl_de(FILE *fp, int64_t file_size, TeEph *eph) {
   if (file_size < 2 * 4096)
     return -2;
@@ -723,7 +782,15 @@ static int try_open_jpl_de(FILE *fp, int64_t file_size, TeEph *eph) {
   return 0;
 }
 
-/* ---- Public open / close ---- */
+/*
+ * ============================================================================
+ * Public Lifecycle & Inspection API
+ * ============================================================================
+ * `te_open()` auto-detects the file format by inspecting its leading magic:
+ *   1. Combined container ("TE441C\0\0" or "TE441P\0\0")
+ *   2. Any of the 26 standalone Chebyshev or Poisson per-body `.bin` files
+ *   3. Official JPL binary ephemeris ("JPL Planetary Ephemeris DE...")
+ */
 int te_open(const char *path, TeLoadMode mode, TeEph *eph) {
   if (!path || !eph)
     return -1;
@@ -940,7 +1007,20 @@ int te_has_body(const TeEph *eph, TeBodyId body_id) {
   return 0;
 }
 
-/* ---- Native evaluators ---- */
+/*
+ * ============================================================================
+ * Native Payload Evaluators (Chebyshev & Poisson)
+ * ============================================================================
+ */
+
+/*
+ * Evaluate an `n_comp`-component Chebyshev polynomial of `nc` terms over
+ * `[t0, t1]` (JED) using the standard forward recurrence:
+ *   T_0(x) = 1,  T_1(x) = x,  T_k(x) = 2x T_{k-1}(x) - T_{k-2}(x)
+ *   T'_0(x) = 0, T'_1(x) = 1, T'_k(x) = 2 T_{k-1}(x) + 2x T'_{k-1}(x) - T'_{k-2}(x)
+ * where x = 2*(jed - t0)/(t1 - t0) - 1 in [-1, 1]. Derivatives are scaled by
+ * dx/dt = 2 / ((t1 - t0) * 86400) to convert to per-second units (km/s or rad/s).
+ */
 static void eval_cheb_poly(const double *block_c, int n_comp, uint32_t nc,
                            double t0, double t1, double jed, double *val,
                            double *rate) {
@@ -974,6 +1054,10 @@ static void eval_cheb_poly(const double *block_c, int n_comp, uint32_t nc,
   }
 }
 
+/*
+ * Locate the Chebyshev segment containing `jed`, fetch its coefficients from
+ * RAM or the per-slot 1-block disk cache, and evaluate position/rate.
+ */
 static int eval_slot_cheb(TeEphInternal *im, TeSlot *s, double jed, double *val,
                           double *rate) {
   if (!(jed >= s->t_start && jed <= s->t_end))
@@ -1015,6 +1099,22 @@ static int eval_slot_cheb(TeEphInternal *im, TeSlot *s, double jed, double *val,
   return 0;
 }
 
+/*
+ * Evaluate an equinoctial Poisson series for planets (outer SSB or inner
+ * heliocentric + Sun reflex):
+ *   1. Sum secular polynomial + Poisson terms in normalized time
+ *      tau = (jed - t_mid) / (365.25 * t_half_yr) to obtain equinoctial elements
+ *      (a [AU], lambda [deg], k = e*cos(varpi), h = e*sin(varpi),
+ *       q = tan(i/2)*cos(Omega), p = tan(i/2)*sin(Omega)) and their exact
+ *      time derivatives d/dt_yr.
+ *   2. Solve the equinoctial Kepler equation F - k*sin(F) + h*cos(F) = lambda
+ *      via 8 Newton-Raphson iterations to machine precision.
+ *   3. Project onto the orbital-plane basis vectors (f_vec, g_vec) in J2000
+ *      mean ecliptic coordinates, then rotate to ICRF via ICRF_TO_J2000_ECLIP^T.
+ *   4. Differentiate steps 2-3 analytically for exact velocity (km/s).
+ *   5. For inner planets (add_sun_reflex != 0), add the embedded Cartesian ICRF
+ *      Sun-reflex Poisson series to shift from heliocentric to SSB coordinates.
+ */
 static int eval_equinoctial_poisson(const TeSlot *s, double jed,
                                     int add_sun_reflex, double pos_km[3],
                                     double vel_kms[3]) {
@@ -1072,6 +1172,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
     }
   }
 
+  /* Step 2: Convert equinoctial elements to J2000 mean ecliptic Cartesian */
   double a_km = elem[0] * AU_KM;
   double lam = elem[1] * DEG_TO_RAD;
   double k_eq = elem[2], h_eq = elem[3], q_eq = elem[4], p_eq = elem[5];
@@ -1079,16 +1180,19 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   if (one_m_e2 <= 0.0)
     return -1;
 
+  /* Reduce mean longitude to [0, 2*pi) before Newton-Raphson for precision */
   double lam_mod = fmod(lam, TWO_PI);
   if (lam_mod < 0.0)
     lam_mod += TWO_PI;
 
+  /* Solve equinoctial Kepler equation: F - k*sin(F) + h*cos(F) = lam_mod */
   double F = lam_mod + k_eq * sin(lam_mod) - h_eq * cos(lam_mod);
   for (int it = 0; it < 8; ++it) {
     double sF = sin(F), cF = cos(F);
     F -= (F - k_eq * sF + h_eq * cF - lam_mod) / (1.0 - k_eq * cF - h_eq * sF);
   }
 
+  /* Orbital-plane coordinates (X1, Y1) and equinoctial frame basis (f, g) */
   double sF = sin(F), cF = cos(F);
   double s_e = sqrt(one_m_e2), b = 1.0 / (1.0 + s_e), hkb = h_eq * k_eq * b;
   double uX = (1.0 - h_eq * h_eq * b) * cF + hkb * sF - k_eq;
@@ -1105,6 +1209,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   double ry = X1 * f_vec[1] + Y1 * g_vec[1];
   double rz = X1 * f_vec[2] + Y1 * g_vec[2];
 
+  /* Step 3: Rotate J2000 mean ecliptic -> ICRF via R^T */
   pos_km[0] = rx * ICRF_TO_J2000_ECLIP[0][0] + ry * ICRF_TO_J2000_ECLIP[1][0] +
               rz * ICRF_TO_J2000_ECLIP[2][0];
   pos_km[1] = rx * ICRF_TO_J2000_ECLIP[0][1] + ry * ICRF_TO_J2000_ECLIP[1][1] +
@@ -1112,6 +1217,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   pos_km[2] = rx * ICRF_TO_J2000_ECLIP[0][2] + ry * ICRF_TO_J2000_ECLIP[1][2] +
               rz * ICRF_TO_J2000_ECLIP[2][2];
 
+  /* Step 4: Exact analytical chain-rule velocity (km/yr -> km/s) */
   if (vel_kms) {
     double da_km = delem[0] * AU_KM, dlam = delem[1] * DEG_TO_RAD;
     double dk = delem[2], dh = delem[3], dq = delem[4], dp = delem[5];
@@ -1156,6 +1262,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
         inv_sec;
   }
 
+  /* Step 5: Add embedded SSB Sun-reflex position & velocity for inner planets */
   if (add_sun_reflex) {
     uint32_t sc = s->n_sun_cols;
     double sp[3] = {0, 0, 0}, sv[3] = {0, 0, 0};
@@ -1208,6 +1315,11 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   return 0;
 }
 
+/*
+ * Evaluate the Sun SSB Cartesian harmonic model:
+ *   x_a(tau) = c0 + c1*tau + sum_k [ cos_k * cos(w_k*tau) + sin_k * sin(w_k*tau) ]
+ * where tau = jed - t_ref (days) and velocity scales by 1 / time_scale (86400 s/d).
+ */
 static int eval_sun_poisson(const TeSlot *s, double jed, double pos_km[3],
                             double vel_kms[3]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
@@ -1233,6 +1345,19 @@ static int eval_sun_poisson(const TeSlot *s, double jed, double pos_km[3],
   return 0;
 }
 
+/*
+ * Evaluate the Geocentric Moon Poisson series in the moving ecliptic-of-date
+ * frame:
+ *   1. Evaluate 7 degree-12 argument polynomials in normalized time tau:
+ *      args[0..4] = nonlinear Delaunay angles (D, l, l', F, W1) [rad],
+ *      args[5..6] = Earth's instantaneous ecliptic orientation (q_E, p_E).
+ *   2. Sum secular + Poisson terms for spherical residuals (dlon, lat, r [km]),
+ *      giving ecliptic-of-date spherical coordinates (W1 + dlon, lat, r).
+ *   3. Rotate ecliptic-of-date -> J2000 mean ecliptic using the (q_E, p_E)
+ *      orthonormal triad (f_vec, g_vec, w_vec), then to ICRF via R^T.
+ *   4. Differentiate the spherical coordinates AND moving (q_E, p_E) triad
+ *      analytically for exact geocentric velocity (km/s).
+ */
 static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
                              double vel_kms[3]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
@@ -1370,6 +1495,11 @@ static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
   return 0;
 }
 
+/*
+ * Evaluate the Earth Nutation Poisson series (dpsi, deps in rad) and optional
+ * rates (rad/s) using 5 cubic IAU 1980 Delaunay argument polynomials
+ * (l, l', F, D, Omega).
+ */
 static int eval_nut_poisson(const TeSlot *s, double jed, double nut_rad[2],
                             double rate_rads[2]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
@@ -1452,6 +1582,13 @@ static int eval_nut_poisson(const TeSlot *s, double jed, double nut_rad[2],
   return 0;
 }
 
+/*
+ * Evaluate the Lunar Physical Libration Poisson series for the 3-1-3
+ * principal-axis Euler angles (phi, theta, psi in rad) and optional rates
+ * (rad/s). Uses 6 degree-12 polynomials: Delaunay (D, l, l', F, W1) in
+ * args[0..4] plus mean spin angle psi_mean(tau) in args[5], with `psi`
+ * reconstructed as `args[5] + v[2]` to keep residual amplitudes small.
+ */
 static int eval_libr_poisson(const TeSlot *s, double jed, double euler_rad[3],
                              double rate_rads[3]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
@@ -1536,7 +1673,15 @@ static int eval_libr_poisson(const TeSlot *s, double jed, double euler_rad[3],
   return 0;
 }
 
-/* ---- Official JPL DE evaluator ---- */
+/*
+ * ============================================================================
+ * Official JPL Binary Ephemeris Evaluator (DE441.eph / DE4xx)
+ * ============================================================================
+ * Caches one fixed-size data record (e.g., 32 days = 1,018 doubles for DE441),
+ * locates the requested body's sub-interval using `jpl_ipt[slot_idx] =
+ * { offset_1based, n_coeff, n_subintervals }`, and evaluates via the shared
+ * `eval_cheb_poly()` routine.
+ */
 static int eval_jpl_slot(TeEphInternal *im, int slot_idx, int n_comp,
                          double jed, double *val, double *rate) {
   if (!(jed >= im->jpl_ss[0] && jed <= im->jpl_ss[1]))
@@ -1614,7 +1759,15 @@ static int eval_slot(TeEph *eph, int slot_idx, double jed, double *val,
   }
 }
 
-/* ---- Public evaluation API ---- */
+/*
+ * ============================================================================
+ * Public Evaluation API & Frame Conversions
+ * ============================================================================
+ * Handles native slots 0..12, SSB origin (15), and derived SSB Earth (13) /
+ * Moon (14) states using the exact JPL DE441 mass-ratio formulas:
+ *   r_Earth_SSB = r_EMB - r_Moon_Geo / (1 + EMRAT)
+ *   r_Moon_SSB  = r_EMB + r_Moon_Geo * EMRAT / (1 + EMRAT)
+ */
 int te_eval_body(TeEph *eph, TeBodyId body_id, double jed, double pos_km[3],
                  double vel_kms[3]) {
   if (!eph || !eph->impl || !pos_km)
@@ -1658,6 +1811,8 @@ int te_eval_body(TeEph *eph, TeBodyId body_id, double jed, double pos_km[3],
   return -1;
 }
 
+/* Return non-zero if `id` is an SSB-referenced Cartesian trajectory body
+ * (excludes TE_BODY_MOON_GEO, TE_BODY_NUTATION, and TE_BODY_LIBRATION). */
 static int is_ssb_body(TeBodyId id) {
   return ((int)id >= 0 && (int)id <= 8) || id == TE_BODY_SUN ||
          id == TE_BODY_EARTH_SSB || id == TE_BODY_MOON_SSB || id == TE_BODY_SSB;

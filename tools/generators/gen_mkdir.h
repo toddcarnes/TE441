@@ -46,6 +46,10 @@
   #define TE_MKDIR(p) mkdir((p), 0755)
 #endif
 
+/*
+ * Recursively create all parent directories of `filepath` (equivalent to
+ * `mkdir -p $(dirname filepath)`), ignoring existing directories.
+ */
 static void te_ensure_parent_dirs(const char *filepath) {
     if (!filepath) return;
     char buf[1024];

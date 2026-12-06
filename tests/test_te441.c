@@ -56,6 +56,7 @@
 
 static int fail_count = 0;
 
+/* Record an assertion failure and continue so all failures are reported. */
 static void check(int cond, const char *msg) {
     if (!cond) {
         fprintf(stderr, "FAIL: %s\n", msg);
@@ -74,6 +75,7 @@ static void join_path(char *out, size_t cap, const char *base, const char *rel) 
     snprintf(out, cap, "%s/%s", base, rel);
 }
 
+/* Return the 3D Euclidean distance between two vectors (km or rad). */
 static double vec3_dist(const double a[3], const double b[3]) {
     double d0 = a[0] - b[0], d1 = a[1] - b[1], d2 = a[2] - b[2];
     return sqrt(d0 * d0 + d1 * d1 + d2 * d2);
@@ -83,6 +85,8 @@ static int vec3_finite(const double v[3]) {
     return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]);
 }
 
+/* Compute the angle (in arcseconds) between two 3D direction vectors via
+ * atan2(||a x b||, a . b), which stays numerically accurate down to sub-mas. */
 static double ang_err_as(const double r_ref[3], const double r_est[3]) {
     double cx = r_ref[1] * r_est[2] - r_ref[2] * r_est[1];
     double cy = r_ref[2] * r_est[0] - r_ref[0] * r_est[2];
@@ -178,7 +182,11 @@ int main(int argc, char **argv) {
     check(te_eval_relative(&tep, TE_BODY_MOON_SSB, TE_BODY_EARTH_SSB, 2451545.0, pos2, vel2) == 0, "moon rel");
     check(memcmp(pos, pos2, 24) == 0 && memcmp(vel, vel2, 24) == 0, "relative Moon_SSB-Earth_SSB lossless");
 
-    /* ---- 4. Analytical vs finite-difference derivative checks across all Poisson models ---- */
+    /* ---- 4. Analytical vs central finite-difference derivative checks ----
+     * Verifies exact chain-rule velocities/rates across all 6 distinct Poisson
+     * evaluator implementations: inner equinoctial + Sun reflex (Mercury),
+     * outer equinoctial (Jupiter), Sun Cartesian harmonics (Sun), ecliptic-of-date
+     * Moon Delaunay (Moon), IAU 1980 Nutation, and Lunar Physical Librations. */
     {
         const struct { TeBodyId id; double dt; double tol; } fd_bodies[] = {
             { TE_BODY_MERCURY,  1.0 / 64.0,  5e-5 }, /* inner equinoctial + sun reflex */

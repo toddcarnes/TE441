@@ -104,6 +104,7 @@ typedef struct {
     double   rec[REC_DOUBLES];
 } De441Reader;
 
+/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
 static int seek64(FILE *fp, int64_t offset, int origin) {
 #if defined(_WIN32)
     return _fseeki64(fp, offset, origin);
@@ -112,6 +113,7 @@ static int seek64(FILE *fp, int64_t offset, int origin) {
 #endif
 }
 
+/* Open JPL DE441.eph and parse Record 0 span (ss[3]) and body ipt[] pointer. */
 static int de441_open(De441Reader *r, const char *path) {
     memset(r, 0, sizeof(*r));
     r->cached_idx = -1;
@@ -152,6 +154,7 @@ static int de441_open(De441Reader *r, const char *path) {
     return 0;
 }
 
+/* Close the open JPL DE441 file handle and clear reader state. */
 static void de441_close(De441Reader *r) {
     if (!r) return;
     if (r->fp) {
@@ -160,6 +163,7 @@ static void de441_close(De441Reader *r) {
     }
 }
 
+/* Fetch the cached 32-day DE441 record and evaluate the target via Chebyshev recurrence. */
 static int de441_sun_pos_km(De441Reader *r, double jed, double pos_km[3]) {
     int64_t rec_idx = (int64_t)floor((jed - r->ss[0]) / r->ss[2]);
     if (rec_idx < 0) rec_idx = 0;
@@ -206,6 +210,7 @@ static int de441_sun_pos_km(De441Reader *r, double jed, double pos_km[3]) {
     return 0;
 }
 
+/* Evaluate a 1D Chebyshev series of n terms at normalized coordinate x in [-1, 1]. */
 static double cheb_eval_1d(const double *c, uint32_t n, double x) {
     if (n == 0) return 0.0;
     if (n == 1) return c[0];
@@ -220,6 +225,7 @@ static double cheb_eval_1d(const double *c, uint32_t n, double x) {
     return c[0] + x * b_k1 - b_k2;
 }
 
+/* Project one time segment of DE441 onto n_coeff Chebyshev polynomials via Gauss-Chebyshev DCT. */
 static int fit_cheb_block(De441Reader *r, double t0, double block_days,
                           uint32_t n_coeff, double out_xyz[3][MAX_COEFF]) {
     double nodes[MAX_COEFF];
@@ -257,6 +263,7 @@ static int fit_cheb_block(De441Reader *r, double t0, double block_days,
     return 0;
 }
 
+/* Build the full 30,000-year segmented Chebyshev coefficient table across all blocks. */
 static double *build_fit_table(De441Reader *r, double block_days, uint32_t n_coeff,
                                uint32_t *out_n_blocks) {
     double total_days = r->ss[1] - r->ss[0];
@@ -292,6 +299,7 @@ static double *build_fit_table(De441Reader *r, double block_days, uint32_t n_coe
     return coeffs;
 }
 
+/* Independently verify the fitted Chebyshev table against DE441.eph over off-grid epochs. */
 static int measure_fit_error(De441Reader *r, const double *coeffs,
                              uint32_t n_blocks, double block_days, uint32_t n_coeff,
                              uint32_t n_check, double *out_rms_km, double *out_max_km) {
@@ -332,6 +340,7 @@ static int measure_fit_error(De441Reader *r, const double *coeffs,
     return 0;
 }
 
+/* Write the 48-byte SUN_CHEB header and Chebyshev coefficient table to disk. */
 static int write_sun_bin(const char *out_path, De441Reader *r, const double *coeffs,
                          uint32_t n_blocks, uint32_t n_coeff, double block_days) {
     SunChebHeader hdr;

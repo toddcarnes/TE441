@@ -43,6 +43,7 @@
 #define REC_DOUBLES 1018
 #define REC_BYTES   (REC_DOUBLES * (int64_t)sizeof(double))
 
+/* Strip trailing spaces from fixed 6-char JPL DE441 constant names. */
 static void trim_right(char *s) {
     size_t n = strlen(s);
     while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
@@ -53,6 +54,7 @@ int main(int argc, char **argv) {
     const char *hdr_path = (argc > 2) ? argv[2] : "include/de441_constants.h";
     const char *src_path = (argc > 3) ? argv[3] : "src/de441_constants.c";
 
+    /* Read JPL DE441 Record 0 (metadata & constant names) and Record 1 (values). */
     FILE *fp = fopen(eph_path, "rb");
     if (!fp) { perror("open DE441.eph"); return 1; }
 
@@ -79,6 +81,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* Extract 6-char constant names: first 400 at byte 252, overflow at 2856. */
     char names[REC_DOUBLES][8];
     for (int i = 0; i < ncon; ++i) {
         if (i < 400) memcpy(names[i], rec0 + 252 + i * 6, 6);

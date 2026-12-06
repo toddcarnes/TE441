@@ -127,6 +127,7 @@ typedef struct {
 _Static_assert(sizeof(VenusPoissonHeader) == 72, "VenusPoissonHeader must be 72 bytes");
 _Static_assert(sizeof(VenusPoissonFreq) == 16, "VenusPoissonFreq must be 16 bytes");
 
+/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
 static int seek64(FILE *fp, int64_t offset, int origin) {
 #if defined(_WIN32)
     return _fseeki64(fp, offset, origin);
@@ -135,6 +136,7 @@ static int seek64(FILE *fp, int64_t offset, int origin) {
 #endif
 }
 
+/* Evaluate one body or series from an already-loaded 32-day JPL DE441 record. */
 static void eval_de441_body(const double *rec, const int32_t ipt[3], double granule,
                             double dt, double pos[3], double vel[3]) {
     int offset = ipt[0] - 1;
@@ -173,6 +175,7 @@ static void eval_de441_body(const double *rec, const int32_t ipt[3], double gran
     }
 }
 
+/* Convert ICRF Cartesian (r, v) to J2000 ecliptic non-singular equinoctial elements (a, lam, k, h, q, p). */
 static void state_to_equinoctial(const double r_icrf[3], const double v_icrf[3], double mu,
                                  double *a_au, double *lam_rad,
                                  double *k_eq, double *h_eq,
@@ -241,6 +244,7 @@ static void state_to_equinoctial(const double r_icrf[3], const double v_icrf[3],
     *p_eq    = p;
 }
 
+/* In-place dense lower-triangular Cholesky factorization (A = L * L^T) of the normal matrix. */
 static int cholesky_factor(int n, double *A) {
     for (int j = 0; j < n; ++j) {
         double sum = A[(size_t)j * (size_t)n + (size_t)j];
@@ -264,6 +268,7 @@ static int cholesky_factor(int n, double *A) {
     return 0;
 }
 
+/* Solve L * L^T * x = b via forward and backward triangular substitution. */
 static void cholesky_solve(int n, const double *L, const double *b, double *x) {
     for (int i = 0; i < n; ++i) {
         double s = b[i];
@@ -277,6 +282,7 @@ static void cholesky_solve(int n, const double *L, const double *b, double *x) {
     }
 }
 
+/* Measure empirical mean orbital frequency (cycles/yr) by unwrapping ecliptic longitude over 30,000 yr. */
 static double measure_mean_motion_helio(FILE *fp, const double ss[3],
                                         const int32_t ipt_body[3],
                                         const int32_t ipt_sun[3],
@@ -325,6 +331,7 @@ typedef struct {
     double min_df;
 } FreqBasis;
 
+/* Add a candidate periodic term/frequency if within band limits and Rayleigh-separated from existing lines. */
 static void add_cand(FreqBasis *fb, double f, uint32_t deg_override) {
     if (f < 0.0) f = -f;
     if (f < fb->f_min || f >= fb->f_max) return;
@@ -342,6 +349,7 @@ static void add_cand(FreqBasis *fb, double f, uint32_t deg_override) {
     fb->count++;
 }
 
+/* Populate the theoretical synodic, resonance, and secular perturbation candidate basis. */
 static void build_sun_ssb_basis(FreqBasis *fb,
                                 double f_V, double f_E, double f_M,
                                 double f_J, double f_S, double f_U, double f_N,
@@ -407,6 +415,7 @@ static void build_sun_ssb_basis(FreqBasis *fb,
     }
 }
 
+/* Populate the theoretical synodic, resonance, and secular perturbation candidate basis. */
 static void build_venus_helio_basis(FreqBasis *fb,
                                     double f_Me, double f_V, double f_E,
                                     double f_M, double f_J, double f_S,
@@ -523,6 +532,7 @@ static void build_venus_helio_basis(FreqBasis *fb,
     }
 }
 
+/* In-place Cooley-Tukey radix-2 FFT for empirical residual spectral analysis. */
 static void fft_radix2(int n, double *re, double *im) {
     for (int i = 1, j = 0; i < n; ++i) {
         int bit = n >> 1;
@@ -553,6 +563,7 @@ static void fft_radix2(int n, double *re, double *im) {
     }
 }
 
+/* Evaluate continuous Hann-windowed DFT power at arbitrary frequency for sub-bin NAFF refinement. */
 static double hann_proj_power(int n, double t0, double dt, const double *wsig, double f_cy_yr) {
     double w = TWO_PI * f_cy_yr;
     double c = cos(w * t0), s = sin(w * t0);
@@ -569,6 +580,7 @@ static double hann_proj_power(int n, double t0, double dt, const double *wsig, d
     return sr * sr + si * si;
 }
 
+/* Discover dominant unmodeled residual spectral lines via FFT + golden-section NAFF refinement. */
 static void add_residual_naff_freqs(FreqBasis *fb, int n_samples, const double *t_yr,
                                     const double *res_in, int n_add, uint32_t deg_assign,
                                     int n_fft) {
@@ -668,6 +680,7 @@ static void add_residual_naff_freqs(FreqBasis *fb, int n_samples, const double *
     free(re); free(im); free(sig); free(wsig); free(hann);
 }
 
+/* Assemble and solve the ridge-regularized multi-target normal equations (X^T X + alpha*I) C = X^T Y. */
 static int fit_basis_cholesky(int n_samples, const double *t_yr, const double *tau,
                               int n_targets, double *targets[], const FreqBasis *fb, int poly_deg,
                               int *out_n_cols, double **out_coeffs_flat) {
@@ -771,6 +784,7 @@ static int fit_basis_cholesky(int n_samples, const double *t_yr, const double *t
     return 0;
 }
 
+/* Independent in-builder evaluator reconstructing states and exact analytical rates for verification. */
 static void eval_poisson_state(const VenusPoissonHeader *h,
                                const VenusPoissonFreq *freqs,
                                const double *coeffs,

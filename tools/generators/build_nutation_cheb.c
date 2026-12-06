@@ -46,6 +46,7 @@
 
 #include "gen_mkdir.h"
 
+/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
 static int seek64(FILE *fp, int64_t off, int origin) {
 #if defined(_WIN32)
     return _fseeki64(fp, off, origin);
@@ -90,6 +91,7 @@ typedef struct {
     double  rec[REC_DOUBLES];
 } De441Nut;
 
+/* Fetch the cached 32-day DE441 record and evaluate the target via Chebyshev recurrence. */
 static int de441_nut_eval(De441Nut *d, double jed, double val[2], double rate[2]) {
     int64_t r = (int64_t)floor((jed - d->ss[0]) / d->ss[2]);
     if (r < 0) r = 0;
@@ -127,6 +129,7 @@ static int de441_nut_eval(De441Nut *d, double jed, double val[2], double rate[2]
     return 0;
 }
 
+/* Project one time segment of DE441 onto n_coeff Chebyshev polynomials via Gauss-Chebyshev DCT. */
 static void fit_block_cheb(De441Nut *d, double t0, double t1, int n_coeff, double *out_2nc) {
     double fvals[2][MAX_COEFF];
     double half = 0.5 * (t1 - t0), mid = 0.5 * (t0 + t1);
@@ -150,6 +153,7 @@ static void fit_block_cheb(De441Nut *d, double t0, double t1, int n_coeff, doubl
     }
 }
 
+/* Evaluate the fitted Chebyshev table (position/angle and optional scaled rate) at jed. */
 static void eval_block_cheb(const double *c_2nc, int n_coeff, double t0, double t1,
                             double jed, double val[2], double rate[2]) {
     double span = t1 - t0;

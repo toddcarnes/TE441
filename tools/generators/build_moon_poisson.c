@@ -132,6 +132,7 @@ typedef struct {
 _Static_assert(sizeof(MoonPoissonHeader) == 64, "MoonPoissonHeader must be 64 bytes");
 _Static_assert(sizeof(MoonPoissonTerm) == 16, "MoonPoissonTerm must be 16 bytes");
 
+/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
 static int seek64(FILE *fp, int64_t offset, int origin) {
 #if defined(_WIN32)
     return _fseeki64(fp, offset, origin);
@@ -140,6 +141,7 @@ static int seek64(FILE *fp, int64_t offset, int origin) {
 #endif
 }
 
+/* Evaluate one body or series from an already-loaded 32-day JPL DE441 record. */
 static void eval_de441_body(const double *rec, const int32_t ipt[3], double granule,
                             double dt, double pos[3], double vel[3]) {
     int offset = ipt[0] - 1;
@@ -178,6 +180,7 @@ static void eval_de441_body(const double *rec, const int32_t ipt[3], double gran
     }
 }
 
+/* Rotate a 3D vector from ICRF equatorial to J2000.0 mean ecliptic coordinates. */
 static void icrf_to_eclip(const double in[3], double out[3]) {
     for (int i = 0; i < 3; ++i) {
         out[i] = ICRF_TO_J2000_ECLIP[i][0] * in[0]
@@ -204,6 +207,7 @@ static void eclip_date_triad(double q, double p,
     w_vec[2] = (1.0 - q * q - p * p) * inv_s2;
 }
 
+/* Project a J2000 mean ecliptic vector into the moving ecliptic-of-date frame. */
 static void j2000_eclip_to_date(const double v_j2000[3], double q, double p, double v_date[3]) {
     double f_vec[3], g_vec[3], w_vec[3];
     eclip_date_triad(q, p, f_vec, g_vec, w_vec);
@@ -212,6 +216,7 @@ static void j2000_eclip_to_date(const double v_j2000[3], double q, double p, dou
     v_date[2] = v_j2000[0]*w_vec[0] + v_j2000[1]*w_vec[1] + v_j2000[2]*w_vec[2];
 }
 
+/* In-place dense lower-triangular Cholesky factorization (A = L * L^T) of the normal matrix. */
 static int cholesky_factor(int n, double *A) {
     for (int j = 0; j < n; ++j) {
         double sum = A[(size_t)j * (size_t)n + (size_t)j];
@@ -238,6 +243,7 @@ static int cholesky_factor(int n, double *A) {
     return 0;
 }
 
+/* Solve L * L^T * x = b via forward and backward triangular substitution. */
 static void cholesky_solve(int n, const double *L, const double *b, double *x) {
     for (int i = 0; i < n; ++i) {
         double s = b[i];
@@ -305,6 +311,7 @@ static void fit_poly_1d(int n, const double *tau, const double *y, int deg, doub
     out_c[1] += c1;
 }
 
+/* Evaluate a secular polynomial in tau and optional analytical derivative d/dt_yr. */
 static double eval_poly(const double *c, int deg, double tau, double inv_half, double *deriv_yr) {
     double val = 0.0, dv = 0.0;
     double tp = 1.0, tp_prev = 0.0;
@@ -318,12 +325,14 @@ static double eval_poly(const double *c, int deg, double tau, double inv_half, d
     return val;
 }
 
+/* Wrap an angle in radians into (-pi, pi]. */
 static double wrap_rad_pi(double a) {
     double r = fmod(a + M_PI, TWO_PI);
     if (r < 0.0) r += TWO_PI;
     return r - M_PI;
 }
 
+/* Measure empirical mean orbital frequency (cycles/yr) by unwrapping ecliptic longitude over 30,000 yr. */
 static double measure_planet_freq(FILE *fp, const double ss[3],
                                   const int32_t ipt_body[3], const int32_t ipt_sun[3],
                                   int64_t max_rec, int ns) {
@@ -368,6 +377,7 @@ typedef struct {
     double min_df;
 } TermBasis;
 
+/* Compute the approximate linear frequency (cycles/yr) of a Delaunay multi-index term. */
 static double term_approx_freq(const TermBasis *tb, const MoonPoissonTerm *t) {
     return (double)t->iD  * tb->arg_rate[0]
          + (double)t->il  * tb->arg_rate[1]
@@ -377,6 +387,7 @@ static double term_approx_freq(const TermBasis *tb, const MoonPoissonTerm *t) {
          + t->extra_freq_cy_yr;
 }
 
+/* Add a candidate periodic term/frequency if within band limits and Rayleigh-separated from existing lines. */
 static void add_term(TermBasis *tb, int iD, int il, int ilp, int iF, int iW,
                      double extra_f, uint8_t deg) {
     int sign = 0;
@@ -418,6 +429,7 @@ static void add_term(TermBasis *tb, int iD, int il, int ilp, int iF, int iW,
     tb->list[tb->count++] = cand;
 }
 
+/* Populate the theoretical synodic, resonance, and secular perturbation candidate basis. */
 static void build_moon_basis(TermBasis *tb,
                              double f_V, double f_E, double f_M, double f_J, double f_S) {
     tb->count  = 0;
@@ -634,6 +646,7 @@ static void build_moon_basis(TermBasis *tb,
     add_term(tb, 0,  0, 0, 0, 0, f_M, 1u);
 }
 
+/* Assemble and solve the ridge-regularized multi-target normal equations (X^T X + alpha*I) C = X^T Y. */
 static int fit_moon_cholesky(int n_samples, int sample_stride,
                              const double *t_yr, const double *tau,
                              double *arg_vals[5], double *targets[3],
@@ -792,6 +805,7 @@ static int fit_moon_cholesky(int n_samples, int sample_stride,
     return 0;
 }
 
+/* Evaluate current model residuals across all training samples for spectral peak hunting. */
 static void eval_fit_residual(int n_samples, int stride,
                               const double *t_yr, const double *tau,
                               double *arg_vals[5], double *targets[3],
@@ -835,6 +849,7 @@ static void eval_fit_residual(int n_samples, int stride,
 }
 
 typedef struct { double amp; double freq; } SlowPeak;
+/* qsort comparator ordering candidate spectral peaks by descending amplitude. */
 static int cmp_slow_peak(const void *a, const void *b) {
     double da = ((const SlowPeak *)a)->amp, db = ((const SlowPeak *)b)->amp;
     return (da < db) ? 1 : (da > db ? -1 : 0);
@@ -901,6 +916,7 @@ static int hunt_slow_peaks(int n_samples, int stride, const double *t_yr,
     return tb->count - before;
 }
 
+/* Independent in-builder evaluator reconstructing states and exact analytical rates for verification. */
 static void eval_moon_poisson_state(const MoonPoissonHeader *h,
                                     const double *arg_poly, /* [7 * (arg_poly_deg + 1)] */
                                     const MoonPoissonTerm *terms,

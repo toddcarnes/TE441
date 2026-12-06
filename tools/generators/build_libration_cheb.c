@@ -47,6 +47,7 @@
 
 #include "gen_mkdir.h"
 
+/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
 static int seek64(FILE *fp, int64_t off, int origin) {
 #if defined(_WIN32)
     return _fseeki64(fp, off, origin);
@@ -90,6 +91,7 @@ typedef struct {
     double  rec[REC_DOUBLES];
 } De441Libr;
 
+/* Fetch the cached 32-day DE441 record and evaluate the target via Chebyshev recurrence. */
 static int de441_libr_eval(De441Libr *d, double jed, double val[3], double rate[3]) {
     int64_t r = (int64_t)floor((jed - d->ss[0]) / d->ss[2]);
     if (r < 0) r = 0;
@@ -125,6 +127,7 @@ static int de441_libr_eval(De441Libr *d, double jed, double val[3], double rate[
     return 0;
 }
 
+/* Project one time segment of DE441 onto n_coeff Chebyshev polynomials via Gauss-Chebyshev DCT. */
 static void fit_block_cheb(De441Libr *d, double t0, double t1, int n_coeff, double *out_3nc) {
     double fvals[3][MAX_COEFF];
     double half = 0.5 * (t1 - t0), mid = 0.5 * (t0 + t1);
@@ -147,6 +150,7 @@ static void fit_block_cheb(De441Libr *d, double t0, double t1, int n_coeff, doub
     }
 }
 
+/* Evaluate the fitted Chebyshev table (position/angle and optional scaled rate) at jed. */
 static void eval_block_cheb(const double *c_3nc, int n_coeff, double t0, double t1,
                             double jed, double val[3], double rate[3]) {
     double span = t1 - t0;
@@ -169,6 +173,7 @@ static void eval_block_cheb(const double *c_3nc, int n_coeff, double t0, double 
     }
 }
 
+/* Euclidean norm of a 3-angle residual vector converted from radians to arcseconds. */
 static double vec3_err_as(const double a[3], const double b[3]) {
     double d0 = a[0] - b[0], d1 = a[1] - b[1], d2 = a[2] - b[2];
     return sqrt(d0*d0 + d1*d1 + d2*d2) * RAD_TO_ARCSEC;

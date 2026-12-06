@@ -126,10 +126,23 @@ static void trim_right(char *s) {
     while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
 }
 
+/* Round `v` up to the next 8-byte boundary so embedded doubles stay aligned. */
 static uint64_t align8(uint64_t v) {
     return (v + 7ULL) & ~7ULL;
 }
 
+/*
+ * Assemble one combined TE441 container (`TE441c.bin` or `TE441p.bin`):
+ *   [ 64 B TeContainerHeader ]
+ *   [ 13 * 32 B TeTocEntry ]
+ *   [ n_consts * 16 B TeConstEntry ]
+ *   [ 0..7 B zero padding to 8-byte alignment ]
+ *   [ 13 verbatim standalone .bin payloads, each 8-byte aligned ]
+ *
+ * Pass 1 validates every input file's 8-byte magic and computes TOC offsets.
+ * Pass 2 writes the header, TOC, constants table, and streams each payload in
+ * 4 MB chunks so packing the ~670 MB Chebyshev bundle uses minimal RAM.
+ */
 static int pack_bundle(const char *data_dir, const char *out_name, const char bundle_magic[8],
                        const PackSpec specs[N_SLOTS],
                        const double ss[3], double au_km, double emrat,
@@ -221,6 +234,8 @@ int main(int argc, char **argv) {
     const char *eph_path = (argc > 1) ? argv[1] : "DE441.eph";
     const char *data_dir = (argc > 2) ? argv[2] : "data";
 
+    /* Read JPL DE441.eph Records 0-1 to extract span, AU, EMRAT, and all 645
+     * exact dynamical constants (first 400 names at byte 252, remainder at 2856). */
     FILE *fp = fopen(eph_path, "rb");
     if (!fp) { perror("open DE441.eph"); return 1; }
     unsigned char rec0[REC_BYTES];

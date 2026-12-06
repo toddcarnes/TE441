@@ -53,6 +53,7 @@
 
 #include "gen_mkdir.h"
 
+/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
 static int seek64(FILE *fp, int64_t off, int origin) {
 #if defined(_WIN32)
     return _fseeki64(fp, off, origin);
@@ -133,6 +134,7 @@ static const double ICRF_TO_J2000_ECLIP[3][3] = {
     { -1.0206949565339592e-07, -3.9777699944493955e-01,  9.1748212991456679e-01 }
 };
 
+/* Evaluate one body or series from an already-loaded 32-day JPL DE441 record. */
 static void eval_de441_comp(const double *rec, const int32_t ipt[3], int ncomp, double granule,
                             double dt, double *val, double *rate) {
     int offset = ipt[0] - 1, ncoeff = ipt[1], nsub = ipt[2];
@@ -160,6 +162,7 @@ static void eval_de441_comp(const double *rec, const int32_t ipt[3], int ncomp, 
     }
 }
 
+/* In-place dense lower-triangular Cholesky factorization (A = L * L^T) of the normal matrix. */
 static int cholesky_factor(int n, double *A) {
     for (int j = 0; j < n; ++j) {
         double sum = A[(size_t)j * n + j];
@@ -179,6 +182,7 @@ static int cholesky_factor(int n, double *A) {
     return 0;
 }
 
+/* Solve L * L^T * x = b via forward and backward triangular substitution. */
 static void cholesky_solve(int n, const double *L, const double *b, double *x) {
     for (int i = 0; i < n; ++i) {
         double s = b[i];
@@ -192,6 +196,7 @@ static void cholesky_solve(int n, const double *L, const double *b, double *x) {
     }
 }
 
+/* Fit a 1D secular polynomial in normalized time tau via least squares (Chebyshev-orthogonalized). */
 static void fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg, double *out_c) {
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, y0 = 0.0, y1 = 0.0;
     for (int i = 0; i < n; ++i) {
@@ -226,6 +231,7 @@ static void fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg,
     out_c[0] += c0; out_c[1] += c1;
 }
 
+/* Evaluate a secular polynomial in tau and optional analytical derivative d/dt_yr. */
 static double eval_poly(const double *c, int deg, double tau, double inv_half, double *deriv_yr) {
     double val = 0.0, dv = 0.0, tp = 1.0, tp_prev = 0.0;
     for (int p = 0; p <= deg; ++p) {
@@ -237,6 +243,7 @@ static double eval_poly(const double *c, int deg, double tau, double inv_half, d
     return val;
 }
 
+/* Measure empirical mean orbital frequency (cycles/yr) by unwrapping ecliptic longitude over 30,000 yr. */
 static double measure_planet_freq(FILE *fp, const double ss[3],
                                   const int32_t ipt_b[3], const int32_t ipt_s[3],
                                   int64_t max_rec, int ns) {
@@ -272,12 +279,14 @@ typedef struct {
     double min_df;
 } TermBasis;
 
+/* Compute the approximate linear frequency (cycles/yr) of a Delaunay multi-index term. */
 static double term_freq(const TermBasis *tb, const LibrPoissonTerm *t) {
     return (double)t->iD*tb->arg_rate[0] + (double)t->il*tb->arg_rate[1]
          + (double)t->ilp*tb->arg_rate[2] + (double)t->iF*tb->arg_rate[3]
          + (double)t->iW*tb->arg_rate[4] + t->extra_freq_cy_yr;
 }
 
+/* Add a candidate periodic term/frequency if within band limits and Rayleigh-separated from existing lines. */
 static void add_term(TermBasis *tb, int iD, int il, int ilp, int iF, int iW, double ex, uint8_t deg) {
     int sign = 0;
     if (iD != 0) sign = (iD > 0) ? 1 : -1;
@@ -308,6 +317,7 @@ static void add_term(TermBasis *tb, int iD, int il, int ilp, int iF, int iW, dou
     tb->list[tb->count++] = cand;
 }
 
+/* Assemble and solve the ridge-regularized multi-target normal equations (X^T X + alpha*I) C = X^T Y. */
 static int fit_libr_cholesky(int n_samples, int stride,
                              const double *t_yr, const double *tau,
                              double *arg_vals[5], double *targets[3],
@@ -404,11 +414,13 @@ static int fit_libr_cholesky(int n_samples, int stride,
 }
 
 typedef struct { double amp; double freq; } Peak;
+/* qsort comparator ordering candidate spectral peaks by descending amplitude. */
 static int cmp_peak(const void *a, const void *b) {
     double da = ((const Peak *)a)->amp, db = ((const Peak *)b)->amp;
     return (da < db) ? 1 : (da > db ? -1 : 0);
 }
 
+/* Compute least-squares sin/cos amplitude of a probe frequency against the current residual vector. */
 static double eval_band_amp(int n_use, int step, int stride, const double *t_yr, const double *aW,
                             double *res[3], int use_W, double f_cy_yr) {
     double w = TWO_PI * f_cy_yr;
@@ -427,6 +439,7 @@ static double eval_band_amp(int n_use, int step, int stride, const double *t_yr,
     return sqrt(a0*a0 + a1*a1 + a2*a2);
 }
 
+/* Continuous golden-section search refining a discrete spectral peak frequency to sub-bin precision. */
 static double refine_peak_freq(int n_use, int stride, const double *t_yr, const double *aW,
                                double *res[3], int use_W, double f_init, double df) {
     double a = f_init - df, b = f_init + df;
@@ -448,6 +461,7 @@ static double refine_peak_freq(int n_use, int stride, const double *t_yr, const 
     return 0.5 * (a + b);
 }
 
+/* Scan residual spectra for unmodeled slow/free-mode beats and append refined frequencies to the basis. */
 static int hunt_peaks(int n_samples, int stride, const double *t_yr, const double *tau,
                       double *arg_vals[5], double *targets[3],
                       const TermBasis *tb_fit, int poly_deg, int n_cols, const double *coeffs,
@@ -588,6 +602,7 @@ static int hunt_peaks(int n_samples, int stride, const double *t_yr, const doubl
     return tb_out->count - before;
 }
 
+/* Independent in-builder evaluator reconstructing states and exact analytical rates for verification. */
 static void eval_libr_poisson(const LibrPoissonHeader *h, const double *arg_poly,
                               const LibrPoissonTerm *terms, const double *coeffs,
                               double jed, double val[3], double rate[3]) {

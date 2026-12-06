@@ -45,6 +45,7 @@
 
 #include "gen_mkdir.h"
 
+/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
 static int seek64(FILE *fp, int64_t off, int origin) {
 #if defined(_WIN32)
     return _fseeki64(fp, off, origin);
@@ -116,6 +117,7 @@ typedef struct {
     double  rec[REC_DOUBLES];
 } De441Nut;
 
+/* Fetch the cached 32-day DE441 record and evaluate the target via Chebyshev recurrence. */
 static int de441_nut_eval(De441Nut *d, double jed, double val[2], double rate[2]) {
     int64_t r = (int64_t)floor((jed - d->ss[0]) / d->ss[2]);
     if (r < 0) r = 0;
@@ -151,6 +153,7 @@ static int de441_nut_eval(De441Nut *d, double jed, double val[2], double rate[2]
     return 0;
 }
 
+/* In-place dense lower-triangular Cholesky factorization (A = L * L^T) of the normal matrix. */
 static int cholesky_factor(int n, double *A) {
     for (int j = 0; j < n; ++j) {
         double sum = A[(size_t)j * n + j];
@@ -167,6 +170,7 @@ static int cholesky_factor(int n, double *A) {
     return 0;
 }
 
+/* Solve L * L^T * x = b via forward and backward triangular substitution. */
 static void cholesky_solve(int n, const double *L, const double *b, double *x) {
     for (int i = 0; i < n; ++i) {
         double s = b[i];
@@ -193,12 +197,14 @@ static void convert_T_poly_to_tau(const double cT_as[4], double t_mid, double t_
     out_rad[3] = (c3*b*b*b) * ARCSEC_TO_RAD;
 }
 
+/* Evaluate a secular polynomial in tau and optional analytical derivative d/dt_yr. */
 static double eval_poly3(const double c[4], double tau, double inv_half, double *deriv_yr) {
     double v = c[0] + tau * (c[1] + tau * (c[2] + tau * c[3]));
     if (deriv_yr) *deriv_yr = (c[1] + tau * (2.0 * c[2] + 3.0 * c[3] * tau)) * inv_half;
     return v;
 }
 
+/* Add a candidate periodic term/frequency if within band limits and Rayleigh-separated from existing lines. */
 static void add_nut_term(NutPoissonTerm *list, int *count, const double rates[5],
                          int il, int ilp, int iF, int iD, int iOm, uint8_t deg) {
     int sign = 0;
@@ -230,6 +236,7 @@ static void add_nut_term(NutPoissonTerm *list, int *count, const double rates[5]
     (*count)++;
 }
 
+/* Assemble and solve the ridge-regularized multi-target normal equations (X^T X + alpha*I) C = X^T Y. */
 static int fit_nut(int n_samples, const double *tau, double *arg_vals[5], double *targets[2],
                    const NutPoissonTerm *terms, int n_terms, int poly_deg,
                    int *out_n_cols, double **out_coeffs) {
@@ -302,6 +309,7 @@ static int fit_nut(int n_samples, const double *tau, double *arg_vals[5], double
     return 0;
 }
 
+/* Independent in-builder evaluator reconstructing states and exact analytical rates for verification. */
 static void eval_nut_poisson(const NutPoissonHeader *h, const double *arg_poly,
                              const NutPoissonTerm *terms, const double *coeffs,
                              double jed, double val[2], double rate[2]) {
