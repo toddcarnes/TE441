@@ -92,7 +92,8 @@ typedef struct {
 
 static int de441_libr_eval(De441Libr *d, double jed, double val[3], double rate[3]) {
     int64_t r = (int64_t)floor((jed - d->ss[0]) / d->ss[2]);
-    if (r < 0) r = 0; if (r > d->max_rec) r = d->max_rec;
+    if (r < 0) r = 0;
+    if (r > d->max_rec) r = d->max_rec;
     if (r != d->cached) {
         if (seek64(d->fp, (2 + r) * REC_BYTES, SEEK_SET) != 0 ||
             fread(d->rec, sizeof(double), REC_DOUBLES, d->fp) != REC_DOUBLES) return -1;
@@ -101,9 +102,11 @@ static int de441_libr_eval(De441Libr *d, double jed, double val[3], double rate[
     int offset = d->lpt[0] - 1, ncoeff = d->lpt[1], nsub = d->lpt[2];
     double dt = jed - d->rec[0], sub_len = d->ss[2] / (double)nsub;
     int sub_idx = (int)floor(dt / sub_len);
-    if (sub_idx < 0) sub_idx = 0; if (sub_idx >= nsub) sub_idx = nsub - 1;
+    if (sub_idx < 0) sub_idx = 0;
+    if (sub_idx >= nsub) sub_idx = nsub - 1;
     double x = (2.0 * (dt - sub_idx * sub_len) / sub_len) - 1.0;
-    if (x < -1.0) x = -1.0; if (x > 1.0) x = 1.0;
+    if (x < -1.0) x = -1.0;
+    if (x > 1.0) x = 1.0;
     double vscale = 2.0 / (sub_len * SEC_PER_DAY), two_x = 2.0 * x;
     int base = offset + sub_idx * 3 * ncoeff;
     for (int a = 0; a < 3; ++a) {
@@ -148,7 +151,8 @@ static void eval_block_cheb(const double *c_3nc, int n_coeff, double t0, double 
                             double jed, double val[3], double rate[3]) {
     double span = t1 - t0;
     double x = (2.0 * (jed - t0) / span) - 1.0;
-    if (x < -1.0) x = -1.0; if (x > 1.0) x = 1.0;
+    if (x < -1.0) x = -1.0;
+    if (x > 1.0) x = 1.0;
     double two_x = 2.0 * x, vscale = 2.0 / (span * SEC_PER_DAY);
     for (int a = 0; a < 3; ++a) {
         const double *c = &c_3nc[a * n_coeff];
@@ -202,7 +206,8 @@ int main(int argc, char **argv) {
             for (int i = 0; i < SWEEP_EPOCHS; ++i) {
                 double jed = t_start + (((double)i + 0.3719) / (double)SWEEP_EPOCHS) * span;
                 int64_t blk = (int64_t)floor((jed - t_start) / bd);
-                if (blk < 0) blk = 0; if (blk >= (int64_t)nb) blk = (int64_t)nb - 1;
+                if (blk < 0) blk = 0;
+                if (blk >= (int64_t)nb) blk = (int64_t)nb - 1;
                 if (blk != last_blk) {
                     bt0 = t_start + (double)blk * bd;
                     bt1 = bt0 + bd; if (bt1 > t_end) bt1 = t_end;
@@ -225,7 +230,8 @@ int main(int argc, char **argv) {
                     for (int i = 0; i < SWEEP_EPOCHS; ++i) {
                         double jed = t_start + (((double)i + 0.3719) / (double)SWEEP_EPOCHS) * span;
                         int64_t blk = (int64_t)floor((jed - t_start) / bd);
-                        if (blk < 0) blk = 0; if (blk >= (int64_t)nb) blk = (int64_t)nb - 1;
+                        if (blk < 0) blk = 0;
+                        if (blk >= (int64_t)nb) blk = (int64_t)nb - 1;
                         if (blk != last_blk) {
                             bt0 = t_start + (double)blk * bd;
                             bt1 = bt0 + bd; if (bt1 > t_end) bt1 = t_end;

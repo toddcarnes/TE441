@@ -118,7 +118,8 @@ typedef struct {
 
 static int de441_nut_eval(De441Nut *d, double jed, double val[2], double rate[2]) {
     int64_t r = (int64_t)floor((jed - d->ss[0]) / d->ss[2]);
-    if (r < 0) r = 0; if (r > d->max_rec) r = d->max_rec;
+    if (r < 0) r = 0;
+    if (r > d->max_rec) r = d->max_rec;
     if (r != d->cached) {
         if (seek64(d->fp, (2 + r) * REC_BYTES, SEEK_SET) != 0 ||
             fread(d->rec, sizeof(double), REC_DOUBLES, d->fp) != REC_DOUBLES) return -1;
@@ -127,9 +128,11 @@ static int de441_nut_eval(De441Nut *d, double jed, double val[2], double rate[2]
     int offset = d->ipt[0] - 1, ncoeff = d->ipt[1], nsub = d->ipt[2];
     double dt = jed - d->rec[0], sub_len = d->ss[2] / (double)nsub;
     int sub_idx = (int)floor(dt / sub_len);
-    if (sub_idx < 0) sub_idx = 0; if (sub_idx >= nsub) sub_idx = nsub - 1;
+    if (sub_idx < 0) sub_idx = 0;
+    if (sub_idx >= nsub) sub_idx = nsub - 1;
     double x = (2.0 * (dt - sub_idx * sub_len) / sub_len) - 1.0;
-    if (x < -1.0) x = -1.0; if (x > 1.0) x = 1.0;
+    if (x < -1.0) x = -1.0;
+    if (x > 1.0) x = 1.0;
     double vscale = 2.0 / (sub_len * SEC_PER_DAY), two_x = 2.0 * x;
     int base = offset + sub_idx * 2 * ncoeff;
     for (int a = 0; a < 2; ++a) {

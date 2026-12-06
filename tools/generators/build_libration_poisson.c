@@ -138,9 +138,11 @@ static void eval_de441_comp(const double *rec, const int32_t ipt[3], int ncomp, 
     int offset = ipt[0] - 1, ncoeff = ipt[1], nsub = ipt[2];
     double sub_len = granule / (double)nsub;
     int sub_idx = (int)floor(dt / sub_len);
-    if (sub_idx < 0) sub_idx = 0; if (sub_idx >= nsub) sub_idx = nsub - 1;
+    if (sub_idx < 0) sub_idx = 0;
+    if (sub_idx >= nsub) sub_idx = nsub - 1;
     double x = (2.0 * (dt - sub_idx * sub_len) / sub_len) - 1.0;
-    if (x < -1.0) x = -1.0; if (x > 1.0) x = 1.0;
+    if (x < -1.0) x = -1.0;
+    if (x > 1.0) x = 1.0;
     double vscale = 2.0 / (sub_len * SEC_PER_DAY), two_x = 2.0 * x;
     int base = offset + sub_idx * ncomp * ncoeff;
     for (int a = 0; a < ncomp; ++a) {
@@ -245,7 +247,8 @@ static double measure_planet_freq(FILE *fp, const double ss[3],
         double jed = t_start + ((double)i / (double)(ns - 1)) * (t_end - t_start);
         double ty = (jed - t_mid) / JULIAN_YEAR;
         int64_t r = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (r < 0) r = 0; if (r > max_rec) r = max_rec;
+        if (r < 0) r = 0;
+        if (r > max_rec) r = max_rec;
         if (r != cached) { seek64(fp, (2 + r) * REC_BYTES, SEEK_SET); fread(rec, sizeof(double), REC_DOUBLES, fp); cached = r; }
         double pb[3], ps[3], rh[3], re[3];
         eval_de441_comp(rec, ipt_b, 3, ss[2], jed - rec[0], pb, NULL);
@@ -683,7 +686,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n_psi; ++i) {
         double jed = t_start + ((double)i / (double)(n_psi - 1)) * span;
         int64_t r = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (r < 0) r = 0; if (r > max_rec) r = max_rec;
+        if (r < 0) r = 0;
+        if (r > max_rec) r = max_rec;
         if (r != cached) { seek64(fp, (2 + r) * REC_BYTES, SEEK_SET); fread(rec, sizeof(double), REC_DOUBLES, fp); cached = r; }
         double lv[3]; eval_de441_comp(rec, lpt, 3, ss[2], jed - rec[0], lv, NULL);
         ptau[i] = ((jed - t_mid) / JULIAN_YEAR) / t_half_yr;
@@ -717,7 +721,8 @@ int main(int argc, char **argv) {
         double psi_tr = eval_poly(&arg_poly[5 * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
 
         int64_t r = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (r < 0) r = 0; if (r > max_rec) r = max_rec;
+        if (r < 0) r = 0;
+        if (r > max_rec) r = max_rec;
         if (r != cached) { seek64(fp, (2 + r) * REC_BYTES, SEEK_SET); fread(rec, sizeof(double), REC_DOUBLES, fp); cached = r; }
         double lv[3]; eval_de441_comp(rec, lpt, 3, ss[2], jed - rec[0], lv, NULL);
         targets[0][i] = lv[0];
@@ -911,7 +916,8 @@ int main(int argc, char **argv) {
         double jed = (i == 0) ? t_start : ((i == VERIFY_EPOCHS - 1) ? t_end :
                      t_start + (((double)i + 0.3719) / (double)VERIFY_EPOCHS) * span);
         int64_t r = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (r < 0) r = 0; if (r > max_rec) r = max_rec;
+        if (r < 0) r = 0;
+        if (r > max_rec) r = max_rec;
         if (r != cached) { seek64(fp, (2 + r) * REC_BYTES, SEEK_SET); fread(rec, sizeof(double), REC_DOUBLES, fp); cached = r; }
         double rv[3], rr[3], fv[3], fr[3];
         eval_de441_comp(rec, lpt, 3, ss[2], jed - rec[0], rv, rr);

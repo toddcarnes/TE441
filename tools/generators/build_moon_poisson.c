@@ -336,7 +336,8 @@ static double measure_planet_freq(FILE *fp, const double ss[3],
         double jed = t_start + ((double)i / (double)(ns - 1)) * (t_end - t_start);
         double ty  = (jed - t_mid) / JULIAN_YEAR;
         int64_t rec_idx = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (rec_idx < 0) rec_idx = 0; if (rec_idx > max_rec) rec_idx = max_rec;
+        if (rec_idx < 0) rec_idx = 0;
+        if (rec_idx > max_rec) rec_idx = max_rec;
         if (rec_idx != cached) {
             seek64(fp, (2 + rec_idx) * REC_BYTES, SEEK_SET);
             fread(rec, sizeof(double), REC_DOUBLES, fp);
@@ -1283,7 +1284,8 @@ int main(int argc, char **argv) {
         double pE = eval_poly(&arg_poly[6 * ap_stride], ARG_POLY_DEG, tau[i], 1.0 / t_half_yr, NULL);
 
         int64_t rec_idx = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (rec_idx < 0) rec_idx = 0; if (rec_idx > max_rec) rec_idx = max_rec;
+        if (rec_idx < 0) rec_idx = 0;
+        if (rec_idx > max_rec) rec_idx = max_rec;
         if (rec_idx != cached) {
             seek64(fp, (2 + rec_idx) * REC_BYTES, SEEK_SET);
             fread(rec, sizeof(double), REC_DOUBLES, fp);
@@ -1423,7 +1425,8 @@ int main(int argc, char **argv) {
         else                             jed = t_start + (((double)i + 0.3719) / (double)VERIFY_EPOCHS) * span;
 
         int64_t rec_idx = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (rec_idx < 0) rec_idx = 0; if (rec_idx > max_rec) rec_idx = max_rec;
+        if (rec_idx < 0) rec_idx = 0;
+        if (rec_idx > max_rec) rec_idx = max_rec;
         if (rec_idx != cached) {
             seek64(fp, (2 + rec_idx) * REC_BYTES, SEEK_SET);
             fread(rec, sizeof(double), REC_DOUBLES, fp);
