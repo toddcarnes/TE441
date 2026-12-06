@@ -96,6 +96,193 @@ static double ang_err_as(const double r_ref[3], const double r_est[3]) {
     return atan2(cross, dot) * RAD_TO_ARCSEC;
 }
 
+static int write_bytes(const char *path, const void *buf, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    int ok = (fwrite(buf, 1, len, fp) == len) ? 0 : -1;
+    if (fclose(fp) != 0) ok = -1;
+    return ok;
+}
+
+/* Negative tests for malformed/corrupt container, payload, and JPL headers. */
+static void test_malformed_inputs(const char *valid_tep_path) {
+    const char *tmp = "te441_malformed_test.tmp";
+    TeEph bad = {0};
+
+    /* Read valid TE441p header + TOC as a template */
+    FILE *fp = fopen(valid_tep_path, "rb");
+    if (!fp) { check(0, "open TE441p for malformed test template"); return; }
+    TeContainerHeader hdr;
+    TeTocEntry toc[13];
+    int ok_read = (fread(&hdr, sizeof(hdr), 1, fp) == 1 &&
+                   fread(toc, sizeof(TeTocEntry), 13, fp) == 13);
+    fclose(fp);
+    check(ok_read, "read TE441p template header/TOC");
+    if (!ok_read) return;
+
+    /* 1. Overflow in const_offset + n_constants * 16 */
+    {
+        unsigned char buf[sizeof(TeContainerHeader) + 13 * sizeof(TeTocEntry)];
+        TeContainerHeader h = hdr;
+        h.const_offset = UINT64_MAX - 8ULL;
+        h.n_constants = 10u;
+        memcpy(buf, &h, sizeof(h));
+        memcpy(buf + sizeof(h), toc, sizeof(toc));
+        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write const_offset overflow");
+        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject const_offset uint64 overflow");
+        te_close(&bad);
+    }
+
+    /* 2. Overflow in toc[0].byte_offset + byte_size */
+    {
+        unsigned char buf[sizeof(TeContainerHeader) + 13 * sizeof(TeTocEntry)];
+        TeContainerHeader h = hdr;
+        TeTocEntry t[13];
+        memcpy(t, toc, sizeof(t));
+        h.flags = 0u;
+        h.n_constants = 0u;
+        h.const_offset = 0u;
+        t[0].byte_offset = UINT64_MAX - 16ULL;
+        t[0].byte_size = 64ULL;
+        memcpy(buf, &h, sizeof(h));
+        memcpy(buf + sizeof(h), t, sizeof(t));
+        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write toc overflow");
+        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject toc offset+size uint64 overflow");
+        te_close(&bad);
+    }
+
+    /* 3. Duplicate body_id in TOC */
+    {
+        unsigned char buf[sizeof(TeContainerHeader) + 2 * sizeof(TeTocEntry) + 128];
+        memset(buf, 0, sizeof(buf));
+        TeContainerHeader h = hdr;
+        h.flags = 0u;
+        h.n_constants = 0u;
+        h.const_offset = 0u;
+        h.n_entries = 2u;
+        TeTocEntry t[2];
+        t[0] = toc[10]; /* SUN_POIS */
+        t[0].byte_offset = sizeof(TeContainerHeader) + 2 * sizeof(TeTocEntry);
+        t[0].byte_size = 128u;
+        t[1] = t[0];    /* duplicate body_id = 10 */
+        memcpy(buf, &h, sizeof(h));
+        memcpy(buf + sizeof(h), t, sizeof(t));
+        /* Minimal valid 0-term SUN_POIS payload (56 + 3*16 = 104 bytes) */
+        unsigned char sun_p[104];
+        memset(sun_p, 0, sizeof(sun_p));
+        memcpy(sun_p, "SUN_POIS", 8);
+        uint32_t ver = 1u;
+        double ts = 1.0;
+        memcpy(sun_p + 8, &ver, 4);
+        memcpy(sun_p + 48, &ts, 8);
+        memcpy(buf + t[0].byte_offset, sun_p, sizeof(sun_p));
+        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write duplicate body_id");
+        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject duplicate body_id in TOC");
+        te_close(&bad);
+    }
+
+    /* 4. Truncated Poisson payload (byte_size too small for n_terms) */
+    {
+        unsigned char sun_p[104];
+        memset(sun_p, 0, sizeof(sun_p));
+        memcpy(sun_p, "SUN_POIS", 8);
+        uint32_t ver = 1u, nterms = 500u;
+        double ts = 1.0;
+        memcpy(sun_p + 8, &ver, 4);
+        memcpy(sun_p + 12, &nterms, 4);
+        memcpy(sun_p + 48, &ts, 8);
+        check(write_bytes(tmp, sun_p, sizeof(sun_p)) == 0, "write truncated SUN_POIS");
+        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject truncated SUN_POIS");
+        te_close(&bad);
+    }
+
+    /* 5. Non-null-terminated constant name in bundle is safely terminated */
+    {
+        unsigned char buf[sizeof(TeContainerHeader) + sizeof(TeTocEntry) + sizeof(TeConstEntry) + 104];
+        memset(buf, 0, sizeof(buf));
+        TeContainerHeader h = hdr;
+        h.flags = 1u;
+        h.n_entries = 1u;
+        h.n_constants = 1u;
+        h.const_offset = sizeof(TeContainerHeader) + sizeof(TeTocEntry);
+        TeTocEntry t = toc[10];
+        t.byte_offset = h.const_offset + sizeof(TeConstEntry);
+        t.byte_size = 104u;
+        TeConstEntry c;
+        memcpy(c.name, "ABCDEFGH", 8); /* intentionally no NUL byte */
+        c.value = 42.0;
+        unsigned char sun_p[104];
+        memset(sun_p, 0, sizeof(sun_p));
+        memcpy(sun_p, "SUN_POIS", 8);
+        uint32_t ver = 1u;
+        double ts = 1.0;
+        memcpy(sun_p + 8, &ver, 4);
+        memcpy(sun_p + 48, &ts, 8);
+        memcpy(buf, &h, sizeof(h));
+        memcpy(buf + sizeof(h), &t, sizeof(t));
+        memcpy(buf + h.const_offset, &c, sizeof(c));
+        memcpy(buf + t.byte_offset, sun_p, sizeof(sun_p));
+        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write non-NUL const name");
+        check(te_open(tmp, TE_LOAD_AUTO, &bad) == 0, "open bundle with 8-char const name");
+        if (bad.impl) {
+            const TeConstEntry *ce = te_const_at(&bad, 0);
+            check(ce != NULL && ce->name[7] == '\0' && strcmp(ce->name, "ABCDEFG") == 0,
+                  "non-NUL const name safely terminated");
+            double v = 0.0;
+            check(te_const_find(&bad, "ABCDEFG", &v) == 0 && v == 42.0,
+                  "find safely terminated const");
+        }
+        te_close(&bad);
+    }
+
+    /* 6. Mismatched payload type inside TE441P (Chebyshev magic inside Poisson bundle) */
+    {
+        unsigned char buf[sizeof(TeContainerHeader) + sizeof(TeTocEntry) + 128];
+        memset(buf, 0, sizeof(buf));
+        TeContainerHeader h = hdr;
+        h.flags = 0u;
+        h.n_entries = 1u;
+        h.n_constants = 0u;
+        h.const_offset = 0u;
+        TeTocEntry t = {0};
+        t.body_id = 10u;
+        t.format_kind = 1u; /* TE_FMT_CHEB_3D */
+        memcpy(t.payload_magic, "SUN_CHEB", 8);
+        t.byte_offset = sizeof(TeContainerHeader) + sizeof(TeTocEntry);
+        t.byte_size = 128u;
+        memcpy(buf, &h, sizeof(h));
+        memcpy(buf + sizeof(h), &t, sizeof(t));
+        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write mismatched bundle");
+        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject Chebyshev payload in TE441P bundle");
+        te_close(&bad);
+    }
+
+    /* 7. JPL DE header with overflowing ipt[0] multiplication */
+    {
+        unsigned char jpl_buf[2 * 4096];
+        memset(jpl_buf, 0, sizeof(jpl_buf));
+        memcpy(jpl_buf, "JPL Planetary Ephemeris DE441", 29);
+        double ss[3] = { 2451545.0, 2451577.0, 32.0 };
+        int32_t ncon = 1, denum = 441;
+        double au = 149597870.7, emrat = 81.3;
+        int32_t ipt[12][3] = {0};
+        ipt[0][0] = 3;
+        ipt[0][1] = 65536;
+        ipt[0][2] = 65536; /* 3 * 65536 * 65536 overflows uint32_t */
+        memcpy(jpl_buf + 2652, ss, 24);
+        memcpy(jpl_buf + 2676, &ncon, 4);
+        memcpy(jpl_buf + 2680, &au, 8);
+        memcpy(jpl_buf + 2688, &emrat, 8);
+        memcpy(jpl_buf + 2696, ipt, sizeof(ipt));
+        memcpy(jpl_buf + 2840, &denum, 4);
+        check(write_bytes(tmp, jpl_buf, sizeof(jpl_buf)) == 0, "write overflowing JPL header");
+        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject overflowing JPL ipt multiplication");
+        te_close(&bad);
+    }
+
+    remove(tmp);
+}
+
 int main(int argc, char **argv) {
     const char *root = (argc > 1) ? argv[1] : ".";
     char p_tep[512], p_tec[512], p_de[512];
@@ -177,10 +364,33 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Lossless Moon_SSB - Earth_SSB == Moon_Geo fast path */
+    /* Lossless Moon_SSB - Earth_SSB == Moon_Geo fast path & relative-state paths */
     check(te_eval_body(&tep, TE_BODY_MOON_GEO, 2451545.0, pos, vel) == 0, "moon geo");
     check(te_eval_relative(&tep, TE_BODY_MOON_SSB, TE_BODY_EARTH_SSB, 2451545.0, pos2, vel2) == 0, "moon rel");
     check(memcmp(pos, pos2, 24) == 0 && memcmp(vel, vel2, 24) == 0, "relative Moon_SSB-Earth_SSB lossless");
+
+    check(te_eval_relative(&tep, TE_BODY_EARTH_SSB, TE_BODY_MOON_SSB, 2451545.0, pos2, vel2) == 0, "earth rel moon");
+    check(pos2[0] == -pos[0] && pos2[1] == -pos[1] && pos2[2] == -pos[2] &&
+          vel2[0] == -vel[0] && vel2[1] == -vel[1] && vel2[2] == -vel[2],
+          "relative Earth_SSB-Moon_SSB negated fast path");
+
+    check(te_eval_relative(&tep, TE_BODY_MARS, TE_BODY_MARS, 2451545.0, pos2, vel2) == 0, "same target==center");
+    check(pos2[0] == 0.0 && pos2[1] == 0.0 && pos2[2] == 0.0 &&
+          vel2[0] == 0.0 && vel2[1] == 0.0 && vel2[2] == 0.0,
+          "relative target==center is zero");
+
+    {
+        double pm[3], vm[3], pe[3], ve[3], pr[3], vr[3];
+        check(te_eval_body(&tep, TE_BODY_MARS, 2451545.0, pm, vm) == 0, "mars ssb");
+        check(te_eval_body(&tep, TE_BODY_EARTH_SSB, 2451545.0, pe, ve) == 0, "earth ssb");
+        check(te_eval_relative(&tep, TE_BODY_MARS, TE_BODY_EARTH_SSB, 2451545.0, pr, vr) == 0, "mars rel earth");
+        check(pr[0] == pm[0] - pe[0] && pr[1] == pm[1] - pe[1] && pr[2] == pm[2] - pe[2] &&
+              vr[0] == vm[0] - ve[0] && vr[1] == vm[1] - ve[1] && vr[2] == vm[2] - ve[2],
+              "relative Mars-Earth matches subtraction");
+    }
+
+    /* Malformed/corrupt file negative tests */
+    test_malformed_inputs(p_tep);
 
     /* ---- 4. Analytical vs central finite-difference derivative checks ----
      * Verifies exact chain-rule velocities/rates across all 6 distinct Poisson
@@ -260,9 +470,9 @@ int main(int argc, char **argv) {
                     for (int i = 0; i < N; ++i) {
                         double jed = (i == 0) ? t0 : ((i == N - 1) ? jpl.info.t_end : t0 + (((double)i + 0.3719) / N) * span);
                         double r[2], c[2], po[2];
-                        te_eval_nutation(&jpl, jed, r, NULL);
-                        te_eval_nutation(&tec, jed, c, NULL);
-                        te_eval_nutation(&tep, jed, po, NULL);
+                        check(te_eval_nutation(&jpl, jed, r, NULL) == 0, "jpl nut eval");
+                        check(te_eval_nutation(&tec, jed, c, NULL) == 0, "tec nut eval");
+                        check(te_eval_nutation(&tep, jed, po, NULL) == 0, "tep nut eval");
                         double ce = hypot(c[0] - r[0], c[1] - r[1]) * RAD_TO_ARCSEC;
                         double pe = hypot(po[0] - r[0], po[1] - r[1]) * RAD_TO_ARCSEC;
                         if (ce > cm) cm = ce;
@@ -275,9 +485,9 @@ int main(int argc, char **argv) {
                     for (int i = 0; i < N; ++i) {
                         double jed = (i == 0) ? t0 : ((i == N - 1) ? jpl.info.t_end : t0 + (((double)i + 0.3719) / N) * span);
                         double r[3], c[3], po[3];
-                        te_eval_libration(&jpl, jed, r, NULL);
-                        te_eval_libration(&tec, jed, c, NULL);
-                        te_eval_libration(&tep, jed, po, NULL);
+                        check(te_eval_libration(&jpl, jed, r, NULL) == 0, "jpl libr eval");
+                        check(te_eval_libration(&tec, jed, c, NULL) == 0, "tec libr eval");
+                        check(te_eval_libration(&tep, jed, po, NULL) == 0, "tep libr eval");
                         double ce = vec3_dist(c, r) * RAD_TO_ARCSEC;
                         double pe = vec3_dist(po, r) * RAD_TO_ARCSEC;
                         if (ce > cm) cm = ce;
@@ -290,9 +500,9 @@ int main(int argc, char **argv) {
                     for (int i = 0; i < N; ++i) {
                         double jed = (i == 0) ? t0 : ((i == N - 1) ? jpl.info.t_end : t0 + (((double)i + 0.3719) / N) * span);
                         double rp[3], cp[3], pp[3];
-                        te_eval_body(&jpl, id, jed, rp, NULL);
-                        te_eval_body(&tec, id, jed, cp, NULL);
-                        te_eval_body(&tep, id, jed, pp, NULL);
+                        check(te_eval_body(&jpl, id, jed, rp, NULL) == 0, "jpl body eval");
+                        check(te_eval_body(&tec, id, jed, cp, NULL) == 0, "tec body eval");
+                        check(te_eval_body(&tep, id, jed, pp, NULL) == 0, "tep body eval");
                         double ce = vec3_dist(cp, rp);
                         if (ce > cm) cm = ce;
                         if (id != TE_BODY_SUN) {
@@ -305,6 +515,99 @@ int main(int argc, char **argv) {
                 }
             }
             printf("Extended local suite (DE441.eph + TE441c.bin + TE441p.bin, 5000 epochs x 15 targets): OK\n");
+        }
+
+        /* ---- 6. Optional standalone per-body .bin parity vs TE441c / TE441p ---- */
+        {
+            static const struct { TeBodyId id; const char *cheb_rel; const char *pois_rel; } single_files[13] = {
+                { TE_BODY_MERCURY,   "data/Chebyshev/mercury.bin",   "data/Poisson/mercury_poisson.bin"   },
+                { TE_BODY_VENUS,     "data/Chebyshev/venus.bin",     "data/Poisson/venus_poisson.bin"     },
+                { TE_BODY_EMB,       "data/Chebyshev/emb.bin",       "data/Poisson/emb_poisson.bin"       },
+                { TE_BODY_MARS,      "data/Chebyshev/mars.bin",      "data/Poisson/mars_poisson.bin"      },
+                { TE_BODY_JUPITER,   "data/Chebyshev/jupiter.bin",   "data/Poisson/jupiter_poisson.bin"   },
+                { TE_BODY_SATURN,    "data/Chebyshev/saturn.bin",    "data/Poisson/saturn_poisson.bin"    },
+                { TE_BODY_URANUS,    "data/Chebyshev/uranus.bin",    "data/Poisson/uranus_poisson.bin"    },
+                { TE_BODY_NEPTUNE,   "data/Chebyshev/neptune.bin",   "data/Poisson/neptune_poisson.bin"   },
+                { TE_BODY_PLUTO,     "data/Chebyshev/pluto.bin",     "data/Poisson/pluto_poisson.bin"     },
+                { TE_BODY_MOON_GEO,  "data/Chebyshev/moon.bin",      "data/Poisson/moon_poisson.bin"      },
+                { TE_BODY_SUN,       "data/Chebyshev/sun.bin",       "data/Poisson/sun_poisson.bin"       },
+                { TE_BODY_NUTATION,  "data/Chebyshev/nutation.bin",  "data/Poisson/nutation_poisson.bin"  },
+                { TE_BODY_LIBRATION, "data/Chebyshev/libration.bin", "data/Poisson/libration_poisson.bin" }
+            };
+            int checked_single = 0;
+            for (int i = 0; i < 13; ++i) {
+                char pc[512], pp[512];
+                join_path(pc, sizeof(pc), root, single_files[i].cheb_rel);
+                join_path(pp, sizeof(pp), root, single_files[i].pois_rel);
+                TeBodyId id = single_files[i].id;
+                if (file_exists(pc)) {
+                    TeEph sc = {0};
+                    check(te_open(pc, TE_LOAD_STREAM, &sc) == 0 && sc.info.kind == TE_FILE_SINGLE_CHEB,
+                          "open standalone Chebyshev");
+                    if (id == TE_BODY_NUTATION) {
+                        double a[2], ra[2], b[2], rb[2];
+                        check(te_eval_nutation(&sc, 2451545.0, a, ra) == 0 &&
+                              te_eval_nutation(&tec, 2451545.0, b, rb) == 0 &&
+                              memcmp(a, b, 16) == 0 && memcmp(ra, rb, 16) == 0,
+                              "standalone Chebyshev nutation bit-exact parity");
+                    } else if (id == TE_BODY_LIBRATION) {
+                        double a[3], ra[3], b[3], rb[3];
+                        check(te_eval_libration(&sc, 2451545.0, a, ra) == 0 &&
+                              te_eval_libration(&tec, 2451545.0, b, rb) == 0 &&
+                              memcmp(a, b, 24) == 0 && memcmp(ra, rb, 24) == 0,
+                              "standalone Chebyshev libration bit-exact parity");
+                    } else {
+                        double a[3], ra[3], b[3], rb[3];
+                        check(te_eval_body(&sc, id, 2451545.0, a, ra) == 0 &&
+                              te_eval_body(&tec, id, 2451545.0, b, rb) == 0 &&
+                              memcmp(a, b, 24) == 0 && memcmp(ra, rb, 24) == 0,
+                              "standalone Chebyshev body bit-exact parity");
+                    }
+                    /* Verify TE_LOAD_MEMORY vs TE_LOAD_STREAM parity on small standalone Chebyshev (Pluto) */
+                    if (id == TE_BODY_PLUTO) {
+                        TeEph scm = {0};
+                        double a[3], ra[3], b[3], rb[3];
+                        check(te_open(pc, TE_LOAD_MEMORY, &scm) == 0 && scm.info.in_memory == 1,
+                              "open standalone Pluto in RAM");
+                        check(te_eval_body(&sc, id, 2451545.0, a, ra) == 0 &&
+                              te_eval_body(&scm, id, 2451545.0, b, rb) == 0 &&
+                              memcmp(a, b, 24) == 0 && memcmp(ra, rb, 24) == 0,
+                              "Chebyshev STREAM vs MEMORY bit-exact parity");
+                        te_close(&scm);
+                    }
+                    te_close(&sc);
+                    checked_single++;
+                }
+                if (file_exists(pp)) {
+                    TeEph sp = {0};
+                    check(te_open(pp, TE_LOAD_AUTO, &sp) == 0 && sp.info.kind == TE_FILE_SINGLE_POIS,
+                          "open standalone Poisson");
+                    if (id == TE_BODY_NUTATION) {
+                        double a[2], ra[2], b[2], rb[2];
+                        check(te_eval_nutation(&sp, 2451545.0, a, ra) == 0 &&
+                              te_eval_nutation(&tep, 2451545.0, b, rb) == 0 &&
+                              memcmp(a, b, 16) == 0 && memcmp(ra, rb, 16) == 0,
+                              "standalone Poisson nutation bit-exact parity");
+                    } else if (id == TE_BODY_LIBRATION) {
+                        double a[3], ra[3], b[3], rb[3];
+                        check(te_eval_libration(&sp, 2451545.0, a, ra) == 0 &&
+                              te_eval_libration(&tep, 2451545.0, b, rb) == 0 &&
+                              memcmp(a, b, 24) == 0 && memcmp(ra, rb, 24) == 0,
+                              "standalone Poisson libration bit-exact parity");
+                    } else {
+                        double a[3], ra[3], b[3], rb[3];
+                        check(te_eval_body(&sp, id, 2451545.0, a, ra) == 0 &&
+                              te_eval_body(&tep, id, 2451545.0, b, rb) == 0 &&
+                              memcmp(a, b, 24) == 0 && memcmp(ra, rb, 24) == 0,
+                              "standalone Poisson body bit-exact parity");
+                    }
+                    te_close(&sp);
+                    checked_single++;
+                }
+            }
+            if (checked_single > 0) {
+                printf("Standalone single-body parity suite (%d files vs bundles): OK\n", checked_single);
+            }
         }
         te_close(&jpl);
         te_close(&tec);

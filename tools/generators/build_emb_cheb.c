@@ -38,7 +38,12 @@
  */
 
 #if !defined(_WIN32)
-  #define _FILE_OFFSET_BITS 64
+  #ifndef _POSIX_C_SOURCE
+    #define _POSIX_C_SOURCE 200809L
+  #endif
+  #ifndef _FILE_OFFSET_BITS
+    #define _FILE_OFFSET_BITS 64
+  #endif
 #endif
 
 #include <math.h>
