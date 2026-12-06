@@ -32,3 +32,6 @@ data/Poisson/
 CMakeUserPresets.json
 .DS_Store
 Thumbs.db
+
+# Graphify knowledge graph outputs
+graphify-out/
