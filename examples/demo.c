@@ -112,22 +112,31 @@ int main(int argc, char **argv) {
             if (!te_has_body(&e1, id) || !te_has_body(&e2, id)) continue;
             if (id == TE_BODY_NUTATION) {
                 double a[2], b2[2];
-                te_eval_nutation(&e1, jed, a, NULL);
-                te_eval_nutation(&e2, jed, b2, NULL);
-                printf("  %-14s: delta = %.6f\"\n",
-                       te_body_name(id), hypot(a[0] - b2[0], a[1] - b2[1]) * RAD_TO_ARCSEC);
+                if (te_eval_nutation(&e1, jed, a, NULL) == 0 &&
+                    te_eval_nutation(&e2, jed, b2, NULL) == 0) {
+                    printf("  %-14s: delta = %.6f\"\n",
+                           te_body_name(id), hypot(a[0] - b2[0], a[1] - b2[1]) * RAD_TO_ARCSEC);
+                } else {
+                    printf("  %-14s: (out of range)\n", te_body_name(id));
+                }
             } else if (id == TE_BODY_LIBRATION) {
                 double a[3], b2[3];
-                te_eval_libration(&e1, jed, a, NULL);
-                te_eval_libration(&e2, jed, b2, NULL);
-                double d = sqrt((a[0]-b2[0])*(a[0]-b2[0]) + (a[1]-b2[1])*(a[1]-b2[1]) + (a[2]-b2[2])*(a[2]-b2[2])) * RAD_TO_ARCSEC;
-                printf("  %-14s: delta = %.6f\"\n", te_body_name(id), d);
+                if (te_eval_libration(&e1, jed, a, NULL) == 0 &&
+                    te_eval_libration(&e2, jed, b2, NULL) == 0) {
+                    double d = sqrt((a[0]-b2[0])*(a[0]-b2[0]) + (a[1]-b2[1])*(a[1]-b2[1]) + (a[2]-b2[2])*(a[2]-b2[2])) * RAD_TO_ARCSEC;
+                    printf("  %-14s: delta = %.6f\"\n", te_body_name(id), d);
+                } else {
+                    printf("  %-14s: (out of range)\n", te_body_name(id));
+                }
             } else {
                 double p1[3], p2[3];
-                te_eval_body(&e1, id, jed, p1, NULL);
-                te_eval_body(&e2, id, jed, p2, NULL);
-                double dp = sqrt((p1[0]-p2[0])*(p1[0]-p2[0]) + (p1[1]-p2[1])*(p1[1]-p2[1]) + (p1[2]-p2[2])*(p1[2]-p2[2]));
-                printf("  %-14s: delta_pos = %.6f km\n", te_body_name(id), dp);
+                if (te_eval_body(&e1, id, jed, p1, NULL) == 0 &&
+                    te_eval_body(&e2, id, jed, p2, NULL) == 0) {
+                    double dp = sqrt((p1[0]-p2[0])*(p1[0]-p2[0]) + (p1[1]-p2[1])*(p1[1]-p2[1]) + (p1[2]-p2[2])*(p1[2]-p2[2]));
+                    printf("  %-14s: delta_pos = %.6f km\n", te_body_name(id), dp);
+                } else {
+                    printf("  %-14s: (out of range)\n", te_body_name(id));
+                }
             }
         }
         te_close(&e2);

@@ -49,7 +49,12 @@
  */
 
 #if !defined(_WIN32)
-  #define _FILE_OFFSET_BITS 64
+  #ifndef _POSIX_C_SOURCE
+    #define _POSIX_C_SOURCE 200809L
+  #endif
+  #ifndef _FILE_OFFSET_BITS
+    #define _FILE_OFFSET_BITS 64
+  #endif
 #endif
 
 #include <math.h>
@@ -57,13 +62,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(_WIN32)
-  #include <direct.h>
-#else
-  #include <sys/stat.h>
-  #include <sys/types.h>
-#endif
+#include "gen_mkdir.h"
 
 #ifndef M_PI
   #define M_PI 3.14159265358979323846264338327950288
@@ -99,25 +98,6 @@ static int seek64(FILE *fp, int64_t offset, int origin) {
 #else
     return fseeko(fp, (off_t)offset, origin);
 #endif
-}
-
-/* Recursively create parent directories of the output path if missing. */
-static void ensure_parent_dir(const char *path) {
-    char buf[1024];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (size_t i = strlen(buf); i > 0; --i) {
-        if (buf[i - 1] == '/' || buf[i - 1] == '\\') {
-            buf[i - 1] = '\0';
-            if (buf[0] != '\0') {
-#if defined(_WIN32)
-                _mkdir(buf);
-#else
-                mkdir(buf, 0775);
-#endif
-            }
-            break;
-        }
-    }
 }
 
 /* Evaluate one body or series from an already-loaded 32-day JPL DE441 record. */
@@ -604,7 +584,7 @@ int main(int argc, char **argv) {
     }
 
     /* Write binary file */
-    ensure_parent_dir(out_path);
+    te_ensure_parent_dirs(out_path);
     FILE *out = fopen(out_path, "wb");
     if (!out) {
         perror("Failed to open output binary");

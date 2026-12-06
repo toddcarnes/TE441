@@ -51,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "te441.h"
 #include "generators/gen_mkdir.h"
 
 #define REC_DOUBLES 1018
@@ -67,32 +68,6 @@ typedef enum {
     TE_FMT_POIS_NUT   = 7,
     TE_FMT_POIS_LIBR  = 8
 } TeFormatKind;
-
-typedef struct {
-    char     magic[8];     /* "TE441C\0\0" or "TE441P\0\0" */
-    uint32_t version;      /* 1 */
-    uint32_t flags;        /* bit 0: has_constants */
-    uint32_t n_entries;    /* 13 */
-    uint32_t n_constants;  /* 645 */
-    uint64_t const_offset; /* Byte offset to TeConstEntry[n_constants] */
-    double   t_start;
-    double   t_end;
-    double   au_km;
-    double   emrat;
-} TeContainerHeader;
-
-typedef struct {
-    uint32_t body_id;          /* 0..12 matching DE441.eph ipt[0..12] */
-    uint32_t format_kind;      /* TeFormatKind */
-    char     payload_magic[8]; /* Exact 8-byte magic of embedded payload */
-    uint64_t byte_offset;      /* 8-byte aligned offset from file start */
-    uint64_t byte_size;        /* Exact payload byte length */
-} TeTocEntry;
-
-typedef struct {
-    char   name[8]; /* Null-terminated trimmed DE441 constant name */
-    double value;   /* Exact IEEE-754 double from DE441.eph Record 1 */
-} TeConstEntry;
 
 _Static_assert(sizeof(TeContainerHeader) == 64, "TeContainerHeader must be 64 bytes");
 _Static_assert(sizeof(TeTocEntry) == 32, "TeTocEntry must be 32 bytes");
@@ -155,7 +130,11 @@ static int pack_bundle(const char *data_dir, const char *out_name, const char bu
     char full_path[512];
 
     for (int i = 0; i < N_SLOTS; ++i) {
-        snprintf(full_path, sizeof(full_path), "%s/%s", data_dir, specs[i].rel_path);
+        int n = snprintf(full_path, sizeof(full_path), "%s/%s", data_dir, specs[i].rel_path);
+        if (n < 0 || (size_t)n >= sizeof(full_path)) {
+            fprintf(stderr, "ERROR: path too long for %s\n", specs[i].rel_path);
+            return -1;
+        }
         FILE *in = fopen(full_path, "rb");
         if (!in) { fprintf(stderr, "ERROR: cannot open %s\n", full_path); return -1; }
         char magic[8];
@@ -163,7 +142,10 @@ static int pack_bundle(const char *data_dir, const char *out_name, const char bu
             fprintf(stderr, "ERROR: magic mismatch in %s\n", full_path);
             fclose(in); return -1;
         }
-        seek64(in, 0, SEEK_END);
+        if (seek64(in, 0, SEEK_END) != 0) {
+            fprintf(stderr, "ERROR: seek failed in %s\n", full_path);
+            fclose(in); return -1;
+        }
         int64_t sz = tell64(in);
         fclose(in);
         if (sz <= 0) { fprintf(stderr, "ERROR: invalid size in %s\n", full_path); return -1; }
@@ -190,22 +172,37 @@ static int pack_bundle(const char *data_dir, const char *out_name, const char bu
     hdr.emrat        = emrat;
 
     char out_path[512];
-    snprintf(out_path, sizeof(out_path), "%s/%s", data_dir, out_name);
+    int out_n = snprintf(out_path, sizeof(out_path), "%s/%s", data_dir, out_name);
+    if (out_n < 0 || (size_t)out_n >= sizeof(out_path)) {
+        fprintf(stderr, "ERROR: output path too long for %s\n", out_name);
+        return -1;
+    }
     te_ensure_parent_dirs(out_path);
     FILE *out = fopen(out_path, "wb");
     if (!out) { perror("open output bundle"); return -1; }
 
-    fwrite(&hdr, sizeof(hdr), 1, out);
-    fwrite(toc, sizeof(TeTocEntry), N_SLOTS, out);
-    fwrite(consts, sizeof(TeConstEntry), n_consts, out);
+    if (fwrite(&hdr, sizeof(hdr), 1, out) != 1 ||
+        fwrite(toc, sizeof(TeTocEntry), N_SLOTS, out) != N_SLOTS ||
+        fwrite(consts, sizeof(TeConstEntry), n_consts, out) != n_consts) {
+        fprintf(stderr, "ERROR: failed writing header/TOC/constants to %s\n", out_path);
+        fclose(out); return -1;
+    }
 
-    uint64_t pos = (uint64_t)tell64(out);
+    int64_t pos_i = tell64(out);
+    if (pos_i < 0) { fclose(out); return -1; }
+    uint64_t pos = (uint64_t)pos_i;
     const size_t BUF_SZ = 4u * 1024u * 1024u;
     unsigned char *buf = (unsigned char *)malloc(BUF_SZ);
     if (!buf) { fclose(out); return -1; }
 
     for (int i = 0; i < N_SLOTS; ++i) {
-        while (pos < toc[i].byte_offset) { fputc(0, out); pos++; }
+        while (pos < toc[i].byte_offset) {
+            if (fputc(0, out) == EOF) {
+                fprintf(stderr, "ERROR: padding write failed for %s\n", out_path);
+                free(buf); fclose(out); return -1;
+            }
+            pos++;
+        }
         snprintf(full_path, sizeof(full_path), "%s/%s", data_dir, specs[i].rel_path);
         FILE *in = fopen(full_path, "rb");
         if (!in) { free(buf); fclose(out); return -1; }
@@ -223,7 +220,10 @@ static int pack_bundle(const char *data_dir, const char *out_name, const char bu
     }
 
     free(buf);
-    fclose(out);
+    if (fclose(out) != 0) {
+        perror("close output bundle");
+        return -1;
+    }
     printf("Packed %s (%llu bytes, %.2f MB / %.2f KB; %u entries, %u constants)\n",
            out_path, (unsigned long long)pos, (double)pos / (1024.0 * 1024.0),
            (double)pos / 1024.0, (unsigned)N_SLOTS, (unsigned)n_consts);
@@ -254,7 +254,16 @@ int main(int argc, char **argv) {
     memcpy(&au_km, rec0 + 2680, 8);
     memcpy(&emrat, rec0 + 2688, 8);
 
+    if (ncon <= 0 || ncon > REC_DOUBLES) {
+        fprintf(stderr, "ERROR: unexpected ncon=%d in %s\n", ncon, eph_path);
+        return 1;
+    }
+
     TeConstEntry *consts = (TeConstEntry *)calloc((size_t)ncon, sizeof(TeConstEntry));
+    if (!consts) {
+        fprintf(stderr, "ERROR: out of memory allocating %d constants\n", ncon);
+        return 1;
+    }
     for (int i = 0; i < ncon; ++i) {
         char nm[7];
         if (i < 400) memcpy(nm, rec0 + 252 + i * 6, 6);

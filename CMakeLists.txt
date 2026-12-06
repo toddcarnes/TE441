@@ -1,10 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(te441 VERSION 1.0.0 LANGUAGES C)
 
-set(CMAKE_C_STANDARD 17)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_C_EXTENSIONS OFF)
-
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(TE441_IS_TOP_LEVEL ON)
 else()
@@ -18,6 +14,10 @@ option(TE441_BUILD_GENERATORS   "Build all 27 DE441 ephemeris generators"  OFF)
 option(TE441_WARNINGS_AS_ERRORS "Treat compiler warnings as errors"        OFF)
 
 function(te441_apply_warnings target)
+    set_target_properties(${target} PROPERTIES
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /D_CRT_SECURE_NO_WARNINGS)
         if(TE441_WARNINGS_AS_ERRORS)
@@ -39,6 +39,7 @@ add_library(te441 STATIC
     src/te441.c
 )
 add_library(te441::te441 ALIAS te441)
+target_compile_features(te441 PUBLIC c_std_17)
 target_include_directories(te441 PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
@@ -53,6 +54,7 @@ add_library(de441_constants STATIC
     src/de441_constants.c
 )
 add_library(te441::de441_constants ALIAS de441_constants)
+target_compile_features(de441_constants PUBLIC c_std_17)
 target_include_directories(de441_constants PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
@@ -62,6 +64,7 @@ te441_apply_warnings(de441_constants)
 # ---- Example CLI ----
 if(TE441_BUILD_EXAMPLES)
     add_executable(te441_demo examples/demo.c)
+    target_compile_features(te441_demo PRIVATE c_std_17)
     target_link_libraries(te441_demo PRIVATE te441)
     te441_apply_warnings(te441_demo)
 endif()
@@ -70,6 +73,7 @@ endif()
 if(TE441_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_te441.c")
     enable_testing()
     add_executable(test_te441 tests/test_te441.c)
+    target_compile_features(test_te441 PRIVATE c_std_17)
     target_link_libraries(test_te441 PRIVATE te441 de441_constants)
     te441_apply_warnings(test_te441)
     add_test(NAME te441_suite COMMAND test_te441 "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -78,14 +82,14 @@ endif()
 # ---- Optional bundle packer tool ----
 if((TE441_BUILD_TOOLS OR TE441_BUILD_GENERATORS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_te441.c")
     add_executable(pack_te441 tools/pack_te441.c)
+    target_compile_features(pack_te441 PRIVATE c_std_17)
+    target_include_directories(pack_te441 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     te441_apply_warnings(pack_te441)
 endif()
 
 # ---- Optional full suite of 27 DE441 generators (outputs to data/) ----
 if(TE441_BUILD_GENERATORS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators")
     find_package(OpenMP)
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/Chebyshev")
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/Poisson")
 
     set(TE441_GENERATOR_SOURCES
         tools/generators/build_de441_constants.c
@@ -120,6 +124,7 @@ if(TE441_BUILD_GENERATORS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generato
     foreach(gen_src ${TE441_GENERATOR_SOURCES})
         get_filename_component(gen_name "${gen_src}" NAME_WE)
         add_executable(${gen_name} "${gen_src}")
+        target_compile_features(${gen_name} PRIVATE c_std_17)
         te441_apply_warnings(${gen_name})
         if(NOT MSVC)
             target_compile_options(${gen_name} PRIVATE -Wno-unused-result)
@@ -133,8 +138,10 @@ endif()
 
 # ---- Install rules (used by `cmake --install` and GitHub Release SDK bundles) ----
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 install(TARGETS te441 de441_constants
+    EXPORT te441Targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -143,6 +150,26 @@ install(FILES
     include/te441.h
     include/de441_constants.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+install(EXPORT te441Targets
+    FILE te441Targets.cmake
+    NAMESPACE te441::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/te441
+)
+
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/te441Config.cmake"
+    "include(\"\${CMAKE_CURRENT_LIST_DIR}/te441Targets.cmake\")\n"
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/te441ConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/te441Config.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/te441ConfigVersion.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/te441
 )
 
 if(TARGET te441_demo)

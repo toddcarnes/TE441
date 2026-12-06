@@ -50,6 +50,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) &&             \
+    (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#error "te441.c requires a little-endian host (binary payloads are little-endian)"
+#endif
+
 _Static_assert(sizeof(TeContainerHeader) == 64,
                "TeContainerHeader must be 64 bytes");
 _Static_assert(sizeof(TeTocEntry) == 32, "TeTocEntry must be 32 bytes");
@@ -62,7 +67,6 @@ _Static_assert(sizeof(TeConstEntry) == 16, "TeConstEntry must be 16 bytes");
 #define TE_N_SLOTS 13
 #define TE_AUTO_RAM_LIMIT                                                      \
   (64ULL * 1024ULL * 1024ULL) /* 64 MB threshold for TE_LOAD_AUTO */
-#define AU_KM 149597870.7
 #define SEC_PER_DAY 86400.0
 #define DAYS_PER_JYR 365.25
 #define SEC_PER_JYR (DAYS_PER_JYR * SEC_PER_DAY)
@@ -419,6 +423,11 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
     if (alloc_overflows((size_t)h.n_freqs, sizeof(EquinPoisFreq)) ||
         alloc_overflows((size_t)h.n_cols, 6u * sizeof(double)))
       return -3;
+    uint64_t need_bytes = (uint64_t)sizeof(h) +
+                          (uint64_t)h.n_freqs * sizeof(EquinPoisFreq) +
+                          6ULL * (uint64_t)h.n_cols * sizeof(double);
+    if (byte_size > 0 && need_bytes > byte_size)
+      return -4;
     if (h.n_freqs > 0) {
       s->freqs =
           (EquinPoisFreq *)malloc((size_t)h.n_freqs * sizeof(EquinPoisFreq));
@@ -462,6 +471,13 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
         alloc_overflows((size_t)h.n_sun_freqs, sizeof(EquinPoisFreq)) ||
         alloc_overflows((size_t)h.n_sun_cols, 3u * sizeof(double)))
       return -3;
+    uint64_t need_bytes =
+        (uint64_t)sizeof(h) + (uint64_t)h.n_freqs * sizeof(EquinPoisFreq) +
+        6ULL * (uint64_t)h.n_cols * sizeof(double) +
+        (uint64_t)h.n_sun_freqs * sizeof(EquinPoisFreq) +
+        3ULL * (uint64_t)h.n_sun_cols * sizeof(double);
+    if (byte_size > 0 && need_bytes > byte_size)
+      return -4;
     if (h.n_freqs > 0) {
       s->freqs =
           (EquinPoisFreq *)malloc((size_t)h.n_freqs * sizeof(EquinPoisFreq));
@@ -520,6 +536,10 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
     uint32_t n = h.n_terms;
     if (alloc_overflows((size_t)n, sizeof(double)))
       return -3;
+    uint64_t need_bytes =
+        (uint64_t)sizeof(h) + 3ULL * (2ULL + 3ULL * (uint64_t)n) * sizeof(double);
+    if (byte_size > 0 && need_bytes > byte_size)
+      return -4;
     for (int a = 0; a < 3; ++a) {
       double meta[2];
       if (fread(meta, sizeof(double), 2, fp) != 2)
@@ -567,6 +587,14 @@ static int load_native_slot(FILE *fp, uint64_t byte_offset, uint64_t byte_size,
     if (alloc_overflows((size_t)h.n_cols, (size_t)n_comp * sizeof(double)))
       return -3;
     size_t c_cnt = (size_t)n_comp * (size_t)h.n_cols;
+    uint64_t term_sz =
+        (me->fmt == TE_FMT_POIS_NUT) ? sizeof(NutPoisTerm) : sizeof(MoonLibrTerm);
+    uint64_t need_bytes = (uint64_t)sizeof(h) +
+                          (uint64_t)ap_cnt * sizeof(double) +
+                          (uint64_t)h.n_terms * term_sz +
+                          (uint64_t)c_cnt * sizeof(double);
+    if (byte_size > 0 && need_bytes > byte_size)
+      return -4;
 
     s->arg_poly = (double *)malloc(ap_cnt * sizeof(double));
     if (!s->arg_poly)
@@ -691,25 +719,34 @@ static int try_open_jpl_de(FILE *fp, int64_t file_size, TeEph *eph) {
   uint32_t rec_doubles = 2u;
   for (int i = 0; i < 12; ++i) {
     if (ipt12[i][0] > 0 && ipt12[i][1] > 0 && ipt12[i][2] > 0) {
-      uint32_t ncomp = (i == 11) ? 2u : 3u;
-      uint32_t end_d = (uint32_t)(ipt12[i][0] - 1) +
-                       ncomp * (uint32_t)ipt12[i][1] * (uint32_t)ipt12[i][2];
-      if (end_d > rec_doubles)
-        rec_doubles = end_d;
+      uint64_t ncomp = (i == 11) ? 2ULL : 3ULL;
+      uint64_t end_d = (uint64_t)(ipt12[i][0] - 1) +
+                       ncomp * (uint64_t)ipt12[i][1] * (uint64_t)ipt12[i][2];
+      if (end_d > 4096ULL)
+        return -2;
+      if ((uint32_t)end_d > rec_doubles)
+        rec_doubles = (uint32_t)end_d;
     }
   }
   if (lpt[0] > 0 && lpt[1] > 0 && lpt[2] > 0) {
-    uint32_t end_d =
-        (uint32_t)(lpt[0] - 1) + 3u * (uint32_t)lpt[1] * (uint32_t)lpt[2];
-    if (end_d > rec_doubles)
-      rec_doubles = end_d;
+    uint64_t end_d = (uint64_t)(lpt[0] - 1) +
+                     3ULL * (uint64_t)lpt[1] * (uint64_t)lpt[2];
+    if (end_d > 4096ULL)
+      return -2;
+    if ((uint32_t)end_d > rec_doubles)
+      rec_doubles = (uint32_t)end_d;
   }
-  if (rec_doubles < 100u || rec_doubles > 4096u)
+  if (rec_doubles < 100u || rec_doubles > 4096u ||
+      (uint32_t)ncon > rec_doubles)
     return -2;
 
   int64_t rec_bytes = (int64_t)rec_doubles * (int64_t)sizeof(double);
-  int64_t n_recs = (int64_t)llround((ss[1] - ss[0]) / ss[2]);
-  if (n_recs <= 0 || file_size < (2 + n_recs) * rec_bytes)
+  double n_recs_d = (ss[1] - ss[0]) / ss[2];
+  if (!isfinite(n_recs_d) || n_recs_d < 1.0 || n_recs_d > 1e12)
+    return -2;
+  int64_t n_recs = (int64_t)llround(n_recs_d);
+  if (n_recs <= 0 || n_recs > (INT64_MAX / rec_bytes) - 2 ||
+      file_size < (2 + n_recs) * rec_bytes)
     return -4;
 
   /* Read full Record 0 + Record 1 to extract all ncon exact constants */
@@ -860,9 +897,9 @@ int te_open(const char *path, TeLoadMode mode, TeEph *eph) {
 
     /* Load embedded DE441 constants table if present */
     if ((ch.flags & 1u) && ch.n_constants > 0u && ch.const_offset > 0u) {
-      if (ch.n_constants > 4096u ||
-          ch.const_offset + (uint64_t)ch.n_constants * sizeof(TeConstEntry) >
-              (uint64_t)file_size) {
+      uint64_t const_bytes = (uint64_t)ch.n_constants * sizeof(TeConstEntry);
+      if (ch.n_constants > 4096u || ch.const_offset > (uint64_t)file_size ||
+          const_bytes > (uint64_t)file_size - ch.const_offset) {
         te_close(eph);
         fclose(fp);
         return -2;
@@ -881,6 +918,8 @@ int te_open(const char *path, TeLoadMode mode, TeEph *eph) {
         fclose(fp);
         return -4;
       }
+      for (uint32_t i = 0; i < ch.n_constants; ++i)
+        eph->impl->consts[i].name[7] = '\0';
       eph->impl->n_consts = ch.n_constants;
     }
 
@@ -892,13 +931,17 @@ int te_open(const char *path, TeLoadMode mode, TeEph *eph) {
 
     for (uint32_t i = 0; i < ch.n_entries; ++i) {
       if (toc[i].body_id >= TE_N_SLOTS ||
-          toc[i].byte_offset + toc[i].byte_size > (uint64_t)file_size) {
+          (mask & (1u << toc[i].body_id)) != 0u ||
+          toc[i].byte_offset > (uint64_t)file_size ||
+          toc[i].byte_size > (uint64_t)file_size - toc[i].byte_offset) {
         te_close(eph);
         fclose(fp);
         return -2;
       }
       const MagicEntry *me = find_standalone_magic(toc[i].payload_magic);
-      if (!me || (uint32_t)me->body_id != toc[i].body_id) {
+      if (!me || (uint32_t)me->body_id != toc[i].body_id ||
+          toc[i].format_kind != (uint32_t)me->fmt ||
+          (me->is_cheb != 0) != (is_cheb_bundle != 0)) {
         te_close(eph);
         fclose(fp);
         return -2;
@@ -1099,6 +1142,39 @@ static int eval_slot_cheb(TeEphInternal *im, TeSlot *s, double jed, double *val,
   return 0;
 }
 
+/* Rotate a 3-vector from J2000.0 mean ecliptic to ICRF via R^T and scale. */
+static void rot_eclip_to_icrf(double rx, double ry, double rz, double scale,
+                              double out[3]) {
+  out[0] = (rx * ICRF_TO_J2000_ECLIP[0][0] + ry * ICRF_TO_J2000_ECLIP[1][0] +
+            rz * ICRF_TO_J2000_ECLIP[2][0]) *
+           scale;
+  out[1] = (rx * ICRF_TO_J2000_ECLIP[0][1] + ry * ICRF_TO_J2000_ECLIP[1][1] +
+            rz * ICRF_TO_J2000_ECLIP[2][1]) *
+           scale;
+  out[2] = (rx * ICRF_TO_J2000_ECLIP[0][2] + ry * ICRF_TO_J2000_ECLIP[1][2] +
+            rz * ICRF_TO_J2000_ECLIP[2][2]) *
+           scale;
+}
+
+/* Evaluate `n_polys` polynomials of degree `deg` in normalized time `tau`
+ * (stride `stride`), with optional derivatives d/dt_yr into `dvals`. */
+static void eval_poly_set(const double *coeffs, uint32_t n_polys, size_t stride,
+                          uint32_t deg, double tau, double inv_half,
+                          double *vals, double *dvals) {
+  double tp = 1.0, tp_prev = 0.0;
+  for (uint32_t p = 0; p <= deg; ++p) {
+    double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
+    for (uint32_t a = 0; a < n_polys; ++a) {
+      double cv = coeffs[(size_t)a * stride + p];
+      vals[a] += cv * tp;
+      if (dvals && p > 0)
+        dvals[a] += cv * dp;
+    }
+    tp_prev = tp;
+    tp *= tau;
+  }
+}
+
 /*
  * Evaluate an equinoctial Poisson series for planets (outer SSB or inner
  * heliocentric + Sun reflex):
@@ -1130,18 +1206,8 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   double elem[6] = {0, 0, 0, 0, 0, 0};
   double delem[6] = {0, 0, 0, 0, 0, 0};
 
-  double tp = 1.0, tp_prev = 0.0;
-  for (uint32_t p = 0; p <= s->poly_deg; ++p) {
-    double dp_dt = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-    for (int e = 0; e < 6; ++e) {
-      double cv = s->coeffs[(size_t)e * n_cols + p];
-      elem[e] += cv * tp;
-      if (vel_kms && p > 0)
-        delem[e] += cv * dp_dt;
-    }
-    tp_prev = tp;
-    tp *= tau;
-  }
+  eval_poly_set(s->coeffs, 6u, n_cols, s->poly_deg, tau, inv_half, elem,
+                vel_kms ? delem : NULL);
 
   uint32_t col = s->poly_deg + 1u;
   for (uint32_t i = 0; i < s->n_freqs; ++i) {
@@ -1173,7 +1239,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   }
 
   /* Step 2: Convert equinoctial elements to J2000 mean ecliptic Cartesian */
-  double a_km = elem[0] * AU_KM;
+  double a_km = elem[0] * TE441_DE441_AU_KM;
   double lam = elem[1] * DEG_TO_RAD;
   double k_eq = elem[2], h_eq = elem[3], q_eq = elem[4], p_eq = elem[5];
   double one_m_e2 = 1.0 - k_eq * k_eq - h_eq * h_eq;
@@ -1210,16 +1276,11 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   double rz = X1 * f_vec[2] + Y1 * g_vec[2];
 
   /* Step 3: Rotate J2000 mean ecliptic -> ICRF via R^T */
-  pos_km[0] = rx * ICRF_TO_J2000_ECLIP[0][0] + ry * ICRF_TO_J2000_ECLIP[1][0] +
-              rz * ICRF_TO_J2000_ECLIP[2][0];
-  pos_km[1] = rx * ICRF_TO_J2000_ECLIP[0][1] + ry * ICRF_TO_J2000_ECLIP[1][1] +
-              rz * ICRF_TO_J2000_ECLIP[2][1];
-  pos_km[2] = rx * ICRF_TO_J2000_ECLIP[0][2] + ry * ICRF_TO_J2000_ECLIP[1][2] +
-              rz * ICRF_TO_J2000_ECLIP[2][2];
+  rot_eclip_to_icrf(rx, ry, rz, 1.0, pos_km);
 
   /* Step 4: Exact analytical chain-rule velocity (km/yr -> km/s) */
   if (vel_kms) {
-    double da_km = delem[0] * AU_KM, dlam = delem[1] * DEG_TO_RAD;
+    double da_km = delem[0] * TE441_DE441_AU_KM, dlam = delem[1] * DEG_TO_RAD;
     double dk = delem[2], dh = delem[3], dq = delem[4], dp = delem[5];
     double dF = (dlam + dk * sF - dh * cF) / (1.0 - k_eq * cF - h_eq * sF);
     double ds_e = -(k_eq * dk + h_eq * dh) / s_e;
@@ -1248,37 +1309,15 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
         dX1 * f_vec[1] + X1 * df_vec[1] + dY1 * g_vec[1] + Y1 * dg_vec[1];
     double vz =
         dX1 * f_vec[2] + X1 * df_vec[2] + dY1 * g_vec[2] + Y1 * dg_vec[2];
-    vel_kms[0] =
-        (vx * ICRF_TO_J2000_ECLIP[0][0] + vy * ICRF_TO_J2000_ECLIP[1][0] +
-         vz * ICRF_TO_J2000_ECLIP[2][0]) *
-        inv_sec;
-    vel_kms[1] =
-        (vx * ICRF_TO_J2000_ECLIP[0][1] + vy * ICRF_TO_J2000_ECLIP[1][1] +
-         vz * ICRF_TO_J2000_ECLIP[2][1]) *
-        inv_sec;
-    vel_kms[2] =
-        (vx * ICRF_TO_J2000_ECLIP[0][2] + vy * ICRF_TO_J2000_ECLIP[1][2] +
-         vz * ICRF_TO_J2000_ECLIP[2][2]) *
-        inv_sec;
+    rot_eclip_to_icrf(vx, vy, vz, inv_sec, vel_kms);
   }
 
   /* Step 5: Add embedded SSB Sun-reflex position & velocity for inner planets */
   if (add_sun_reflex) {
     uint32_t sc = s->n_sun_cols;
     double sp[3] = {0, 0, 0}, sv[3] = {0, 0, 0};
-    tp = 1.0;
-    tp_prev = 0.0;
-    for (uint32_t p = 0; p <= s->sun_poly_deg; ++p) {
-      double dp_dt = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-      for (int a = 0; a < 3; ++a) {
-        double cv = s->sun_coeffs[(size_t)a * sc + p];
-        sp[a] += cv * tp;
-        if (vel_kms && p > 0)
-          sv[a] += cv * dp_dt;
-      }
-      tp_prev = tp;
-      tp *= tau;
-    }
+    eval_poly_set(s->sun_coeffs, 3u, sc, s->sun_poly_deg, tau, inv_half, sp,
+                  vel_kms ? sv : NULL);
     col = s->sun_poly_deg + 1u;
     for (uint32_t i = 0; i < s->n_sun_freqs; ++i) {
       double w = TWO_PI * s->sun_freqs[i].freq_cy_yr;
@@ -1368,37 +1407,13 @@ static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
 
   size_t ap_stride = (size_t)s->arg_poly_deg + 1u;
   double args[7] = {0}, dargs[7] = {0};
-  {
-    double tp = 1.0, tp_prev = 0.0;
-    for (uint32_t p = 0; p <= s->arg_poly_deg; ++p) {
-      double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-      for (uint32_t a = 0; a < 7u; ++a) {
-        double cv = s->arg_poly[(size_t)a * ap_stride + p];
-        args[a] += cv * tp;
-        if (vel_kms && p > 0)
-          dargs[a] += cv * dp;
-      }
-      tp_prev = tp;
-      tp *= tau;
-    }
-  }
+  eval_poly_set(s->arg_poly, 7u, ap_stride, s->arg_poly_deg, tau, inv_half,
+                args, vel_kms ? dargs : NULL);
 
   uint32_t nc = s->n_cols;
   double sph[3] = {0}, dsph[3] = {0};
-  {
-    double tp = 1.0, tp_prev = 0.0;
-    for (uint32_t p = 0; p <= s->poly_deg; ++p) {
-      double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-      for (int e = 0; e < 3; ++e) {
-        double cv = s->coeffs[(size_t)e * nc + p];
-        sph[e] += cv * tp;
-        if (vel_kms && p > 0)
-          dsph[e] += cv * dp;
-      }
-      tp_prev = tp;
-      tp *= tau;
-    }
-  }
+  eval_poly_set(s->coeffs, 3u, nc, s->poly_deg, tau, inv_half, sph,
+                vel_kms ? dsph : NULL);
   uint32_t col = s->poly_deg + 1u;
   for (uint32_t i = 0; i < s->n_terms; ++i) {
     const MoonLibrTerm *t = &s->ml_terms[i];
@@ -1451,12 +1466,7 @@ static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
   double ry = xd * f_vec[1] + yd * g_vec[1] + zd * w_vec[1];
   double rz = xd * f_vec[2] + yd * g_vec[2] + zd * w_vec[2];
 
-  pos_km[0] = rx * ICRF_TO_J2000_ECLIP[0][0] + ry * ICRF_TO_J2000_ECLIP[1][0] +
-              rz * ICRF_TO_J2000_ECLIP[2][0];
-  pos_km[1] = rx * ICRF_TO_J2000_ECLIP[0][1] + ry * ICRF_TO_J2000_ECLIP[1][1] +
-              rz * ICRF_TO_J2000_ECLIP[2][1];
-  pos_km[2] = rx * ICRF_TO_J2000_ECLIP[0][2] + ry * ICRF_TO_J2000_ECLIP[1][2] +
-              rz * ICRF_TO_J2000_ECLIP[2][2];
+  rot_eclip_to_icrf(rx, ry, rz, 1.0, pos_km);
 
   if (vel_kms) {
     double dlon = dargs[4] + dsph[0], dlat = dsph[1], dr = dsph[2];
@@ -1479,18 +1489,7 @@ static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
                 yd * dg_vec[1] + vzd * w_vec[1] + zd * dw_vec[1];
     double vz = vxd * f_vec[2] + xd * df_vec[2] + vyd * g_vec[2] +
                 yd * dg_vec[2] + vzd * w_vec[2] + zd * dw_vec[2];
-    vel_kms[0] =
-        (vx * ICRF_TO_J2000_ECLIP[0][0] + vy * ICRF_TO_J2000_ECLIP[1][0] +
-         vz * ICRF_TO_J2000_ECLIP[2][0]) *
-        inv_sec;
-    vel_kms[1] =
-        (vx * ICRF_TO_J2000_ECLIP[0][1] + vy * ICRF_TO_J2000_ECLIP[1][1] +
-         vz * ICRF_TO_J2000_ECLIP[2][1]) *
-        inv_sec;
-    vel_kms[2] =
-        (vx * ICRF_TO_J2000_ECLIP[0][2] + vy * ICRF_TO_J2000_ECLIP[1][2] +
-         vz * ICRF_TO_J2000_ECLIP[2][2]) *
-        inv_sec;
+    rot_eclip_to_icrf(vx, vy, vz, inv_sec, vel_kms);
   }
   return 0;
 }
@@ -1509,36 +1508,12 @@ static int eval_nut_poisson(const TeSlot *s, double jed, double nut_rad[2],
          inv_sec = 1.0 / SEC_PER_JYR;
   size_t ap_stride = (size_t)s->arg_poly_deg + 1u;
   double args[5] = {0}, dargs[5] = {0};
-  {
-    double tp = 1.0, tp_prev = 0.0;
-    for (uint32_t p = 0; p <= s->arg_poly_deg; ++p) {
-      double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-      for (uint32_t a = 0; a < 5u; ++a) {
-        double cv = s->arg_poly[(size_t)a * ap_stride + p];
-        args[a] += cv * tp;
-        if (rate_rads && p > 0)
-          dargs[a] += cv * dp;
-      }
-      tp_prev = tp;
-      tp *= tau;
-    }
-  }
+  eval_poly_set(s->arg_poly, 5u, ap_stride, s->arg_poly_deg, tau, inv_half,
+                args, rate_rads ? dargs : NULL);
   uint32_t nc = s->n_cols;
   double v[2] = {0}, dv[2] = {0};
-  {
-    double tp = 1.0, tp_prev = 0.0;
-    for (uint32_t p = 0; p <= s->poly_deg; ++p) {
-      double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-      for (int e = 0; e < 2; ++e) {
-        double cv = s->coeffs[(size_t)e * nc + p];
-        v[e] += cv * tp;
-        if (rate_rads && p > 0)
-          dv[e] += cv * dp;
-      }
-      tp_prev = tp;
-      tp *= tau;
-    }
-  }
+  eval_poly_set(s->coeffs, 2u, nc, s->poly_deg, tau, inv_half, v,
+                rate_rads ? dv : NULL);
   uint32_t col = s->poly_deg + 1u;
   for (uint32_t i = 0; i < s->n_terms; ++i) {
     const NutPoisTerm *t = &s->nut_terms[i];
@@ -1598,36 +1573,12 @@ static int eval_libr_poisson(const TeSlot *s, double jed, double euler_rad[3],
          inv_sec = 1.0 / SEC_PER_JYR;
   size_t ap_stride = (size_t)s->arg_poly_deg + 1u;
   double args[6] = {0}, dargs[6] = {0};
-  {
-    double tp = 1.0, tp_prev = 0.0;
-    for (uint32_t p = 0; p <= s->arg_poly_deg; ++p) {
-      double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-      for (uint32_t a = 0; a < 6u; ++a) {
-        double cv = s->arg_poly[(size_t)a * ap_stride + p];
-        args[a] += cv * tp;
-        if (rate_rads && p > 0)
-          dargs[a] += cv * dp;
-      }
-      tp_prev = tp;
-      tp *= tau;
-    }
-  }
+  eval_poly_set(s->arg_poly, 6u, ap_stride, s->arg_poly_deg, tau, inv_half,
+                args, rate_rads ? dargs : NULL);
   uint32_t nc = s->n_cols;
   double v[3] = {0}, dv[3] = {0};
-  {
-    double tp = 1.0, tp_prev = 0.0;
-    for (uint32_t p = 0; p <= s->poly_deg; ++p) {
-      double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-      for (int e = 0; e < 3; ++e) {
-        double cv = s->coeffs[(size_t)e * nc + p];
-        v[e] += cv * tp;
-        if (rate_rads && p > 0)
-          dv[e] += cv * dp;
-      }
-      tp_prev = tp;
-      tp *= tau;
-    }
-  }
+  eval_poly_set(s->coeffs, 3u, nc, s->poly_deg, tau, inv_half, v,
+                rate_rads ? dv : NULL);
   uint32_t col = s->poly_deg + 1u;
   for (uint32_t i = 0; i < s->n_terms; ++i) {
     const MoonLibrTerm *t = &s->ml_terms[i];
@@ -1707,6 +1658,8 @@ static int eval_jpl_slot(TeEphInternal *im, int slot_idx, int n_comp,
   }
 
   int off = ipt[0] - 1, nc = ipt[1], nsub = ipt[2];
+  if (!isfinite(im->jpl_rec_buf[0]))
+    return -4;
   double dt = jed - im->jpl_rec_buf[0];
   double sub_len = im->jpl_ss[2] / (double)nsub;
   int si = (int)floor(dt / sub_len);
