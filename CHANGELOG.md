@@ -4,6 +4,21 @@ All notable changes to TE441 are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **In-Memory Ephemeris Loading (`te_open_memory`):** Added `te_open_memory()` to `include/te441.h`, backed by an internal byte-source seam (`FILE*` streaming and memory-buffer adapters) in `src/te441.c` for zero-filesystem loading of `TE441p.bin`, `TE441c.bin`, standalone `.bin` payloads, and JPL DE binary files.
+- **Single-Source Wire Format & Packer Module (`src/te441_format.h`, `src/te441_format.c`):** Centralized all on-disk payload structs, `TeFormatKind`, the 26-entry body catalog, and both in-memory and streaming bundle packers.
+- **Hermetic CI Test Coverage:** Expanded `tests/test_te441.c` to exercise all formats (Chebyshev 3D/2D, standalone Poisson, `TE441c`/`TE441p` bundles, and synthetic JPL DE) in memory without temp files or multi-GB fixtures, and added `tests/test_generators.c` (`te441_generators` CTest target) covering `cheb_builder` and `gen_math` in-process.
+- **Domain Glossary:** Added `GLOSSARY.md` defining core TE441 domain terminology.
+
+### Changed
+- **Consolidated Chebyshev & Poisson Generators (`tools/generators/`):**
+  - Replaced the 13 per-body `build_*_cheb.c` generators with a unified `cheb_builder` library and `build_te441_cheb <body|all>` CLI backed by `te441`.
+  - Extracted a shared `gen_math` numerical/spectral library (Cholesky/ridge, radix-2 FFT, Hann/NAFF refinement, equinoctial transforms, and `te441`-backed verification) and consolidated the 9 planetary Poisson generators into `build_inner_poisson <body|all>` and `build_outer_poisson <body|all>`.
+  - Refactored `pack_te441`, `build_de441_constants`, `build_moon_poisson`, `build_nutation_poisson`, `build_libration_poisson`, and `gen_sun_poisson` to read JPL DE files dynamically through `te441` instead of hardcoded 1,018-double parsers.
+- **Internal `te441.c` Cleanup:** Consolidated duplicated Poisson harmonic derivative loops and equinoctial basis calculations; removed unused `#include <stdio.h>` from `include/te441.h` and removed `-Wno-unused-result` from `CMakeLists.txt`.
+
 ## [1.0.0] - 2026-12-05
 
 ### Added
