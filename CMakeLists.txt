@@ -37,6 +37,7 @@ endfunction()
 # ---- Core universal ephemeris reader library ----
 add_library(te441 STATIC
     src/te441.c
+    src/te441_format.c
 )
 add_library(te441::te441 ALIAS te441)
 target_compile_features(te441 PUBLIC c_std_17)
@@ -74,6 +75,7 @@ if(TE441_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_te441.c"
     enable_testing()
     add_executable(test_te441 tests/test_te441.c)
     target_compile_features(test_te441 PRIVATE c_std_17)
+    target_include_directories(test_te441 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_te441 PRIVATE te441 de441_constants)
     te441_apply_warnings(test_te441)
     add_test(NAME te441_suite COMMAND test_te441 "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -83,7 +85,8 @@ endif()
 if((TE441_BUILD_TOOLS OR TE441_BUILD_GENERATORS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_te441.c")
     add_executable(pack_te441 tools/pack_te441.c)
     target_compile_features(pack_te441 PRIVATE c_std_17)
-    target_include_directories(pack_te441 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_include_directories(pack_te441 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(pack_te441 PRIVATE te441)
     te441_apply_warnings(pack_te441)
 endif()
 

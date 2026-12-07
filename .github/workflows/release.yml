@@ -127,7 +127,7 @@ jobs:
           ROOT="stage/${STAGE_NAME}"
           mkdir -p "${ROOT}/include" "${ROOT}/src" "${ROOT}/examples" "${ROOT}/data" "${ROOT}/docs" dist
           cp include/te441.h include/de441_constants.h "${ROOT}/include/"
-          cp src/te441.c src/de441_constants.c "${ROOT}/src/"
+          cp src/te441.c src/te441_format.h src/te441_format.c src/de441_constants.c "${ROOT}/src/"
           cp examples/demo.c "${ROOT}/examples/"
           cp data/TE441p.bin data/SHA256SUMS.txt "${ROOT}/data/"
           cp docs/FORMAT.md docs/BENCHMARKS.md "${ROOT}/docs/"

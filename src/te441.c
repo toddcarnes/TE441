@@ -42,6 +42,7 @@
 #endif
 
 #include "te441.h"
+#include "te441_format.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -55,16 +56,10 @@
 #error "te441.c requires a little-endian host (binary payloads are little-endian)"
 #endif
 
-_Static_assert(sizeof(TeContainerHeader) == 64,
-               "TeContainerHeader must be 64 bytes");
-_Static_assert(sizeof(TeTocEntry) == 32, "TeTocEntry must be 32 bytes");
-_Static_assert(sizeof(TeConstEntry) == 16, "TeConstEntry must be 16 bytes");
-
 #ifndef M_PI
 #define M_PI 3.14159265358979323846264338327950288
 #endif
 
-#define TE_N_SLOTS 13
 #define TE_AUTO_RAM_LIMIT                                                      \
   (64ULL * 1024ULL * 1024ULL) /* 64 MB threshold for TE_LOAD_AUTO */
 #define SEC_PER_DAY 86400.0
@@ -83,97 +78,6 @@ static const double ICRF_TO_J2000_ECLIP[3][3] = {
     {9.9999999999999423e-01, -7.0782797441991980e-08, 8.0561489389971497e-08},
     {3.2896444238031943e-08, 9.1748212991456968e-01, 3.9777699944494449e-01},
     {-1.0206949565339592e-07, -3.9777699944493955e-01, 9.1748212991456679e-01}};
-
-/* Internal payload format tags matching the TOC `format_kind` field */
-typedef enum {
-  TE_FMT_NONE = 0,
-  TE_FMT_CHEB_3D = 1,    /* Segmented 3-component Chebyshev (planets, Moon, Sun, Libration) */
-  TE_FMT_CHEB_2D = 2,    /* Segmented 2-component Chebyshev (Earth Nutation dpsi, deps) */
-  TE_FMT_POIS_OUTER = 3, /* SSB equinoctial Poisson series (Jupiter..Pluto) */
-  TE_FMT_POIS_INNER = 4, /* Heliocentric equinoctial Poisson + Sun reflex (Mercury..Mars) */
-  TE_FMT_POIS_SUN = 5,   /* 3-axis Cartesian harmonic series (Sun SSB) */
-  TE_FMT_POIS_MOON = 6,  /* Ecliptic-of-date nonlinear Delaunay Poisson (Moon Geo) */
-  TE_FMT_POIS_NUT = 7,   /* IAU 1980 Delaunay Poisson (Earth Nutation) */
-  TE_FMT_POIS_LIBR = 8   /* Nonlinear Delaunay + free-mode Poisson (Lunar Libration) */
-} TeFormatKind;
-
-/* ---- On-disk standalone payload headers & term records (little-endian) ---- */
-
-/* Header for all 13 Chebyshev payloads (48 bytes). Followed immediately by
- * `n_blocks * n_comp * n_coeff` IEEE-754 doubles. */
-typedef struct {
-  char magic[8];
-  uint32_t version, n_blocks, n_coeff, reserved;
-  double t_start, t_end, block_days;
-} ChebPayloadHdr;
-
-/* Header for outer-planet SSB equinoctial Poisson payloads (56 bytes).
- * Followed by EquinPoisFreq[n_freqs] and double[6][n_cols] for (a,lam,k,h,q,p). */
-typedef struct {
-  char magic[8];
-  uint32_t version, poly_deg, n_freqs, n_cols;
-  double t_start, t_end, t_mid, t_half_yr;
-} OuterPoisHdr;
-
-/* Header for inner-planet heliocentric equinoctial Poisson + Sun reflex
- * payloads (72 bytes). Followed by planet freqs/coeffs, then Sun reflex
- * EquinPoisFreq[n_sun_freqs] and double[3][n_sun_cols] in ICRF km. */
-typedef struct {
-  char magic[8];
-  uint32_t version, poly_deg, n_freqs, n_cols;
-  uint32_t sun_poly_deg, n_sun_freqs, n_sun_cols, reserved;
-  double t_start, t_end, t_mid, t_half_yr;
-} InnerPoisHdr;
-
-/* Single periodic line in an equinoctial or Sun-reflex Poisson series.
- * Contributes 2 * (deg + 1) design columns: tau^m * cos(w*t), tau^m * sin(w*t). */
-typedef struct {
-  double freq_cy_yr;
-  uint32_t deg, reserved;
-} EquinPoisFreq;
-
-/* Header for the Sun SSB 3-axis Cartesian harmonic payload (56 bytes).
- * Followed by 3 axes, each storing {c0, c1}, omega[n_terms], cos[n_terms], sin[n_terms]. */
-typedef struct {
-  char magic[8];
-  uint32_t version, n_terms, reserved, reserved2;
-  double t_start, t_end, t_ref, time_scale;
-} SunPoisHdr;
-
-/* Shared header for argument-polynomial Poisson payloads: Moon (7 arg polys),
- * Nutation (5 arg polys), and Lunar Libration (6 arg polys) (64 bytes). */
-typedef struct {
-  char magic[8];
-  uint32_t version, arg_poly_deg, poly_deg, n_terms, n_cols, reserved;
-  double t_start, t_end, t_mid, t_half_yr;
-} ArgPoisHdr;
-
-/* Periodic term for Moon & Libration Poisson: integer multipliers of nonlinear
- * Delaunay arguments (D, l, l', F, W1) plus an optional linear frequency offset
- * (e.g., planetary Venus Great Inequality sidebands or lunar Chandler wobble). */
-typedef struct {
-  int8_t iD, il, ilp, iF, iW;
-  uint8_t deg;
-  uint16_t reserved;
-  double extra_freq_cy_yr;
-} MoonLibrTerm;
-
-/* Periodic term for Earth Nutation Poisson: integer multipliers of the 5
- * IAU 1980 Delaunay arguments (l, l', F, D, Omega). */
-typedef struct {
-  int8_t il, ilp, iF, iD, iOm;
-  uint8_t deg;
-  uint16_t reserved;
-} NutPoisTerm;
-
-_Static_assert(sizeof(ChebPayloadHdr) == 48, "ChebPayloadHdr must be 48 bytes");
-_Static_assert(sizeof(OuterPoisHdr) == 56, "OuterPoisHdr must be 56 bytes");
-_Static_assert(sizeof(InnerPoisHdr) == 72, "InnerPoisHdr must be 72 bytes");
-_Static_assert(sizeof(EquinPoisFreq) == 16, "EquinPoisFreq must be 16 bytes");
-_Static_assert(sizeof(SunPoisHdr) == 56, "SunPoisHdr must be 56 bytes");
-_Static_assert(sizeof(ArgPoisHdr) == 64, "ArgPoisHdr must be 64 bytes");
-_Static_assert(sizeof(MoonLibrTerm) == 16, "MoonLibrTerm must be 16 bytes");
-_Static_assert(sizeof(NutPoisTerm) == 8, "NutPoisTerm must be 8 bytes");
 
 /* ---- In-memory slot representation ---- */
 typedef struct {
@@ -326,56 +230,6 @@ static void trim_right(char *s) {
     s[--n] = '\0';
 }
 
-/*
- * Standalone magic lookup table mapping all 26 individual Chebyshev/Poisson
- * 8-byte file magics to their native DE441 slot (0..12) and payload format.
- * Each 8-byte magic follows `<4-char body, _-padded> + <CHEB|POIS>`.
- */
-typedef struct {
-  char magic[9];
-  TeBodyId body_id;
-  TeFormatKind fmt;
-  int is_cheb;
-} MagicEntry;
-
-static const MagicEntry STANDALONE_MAGICS[] = {
-    {"MERCCHEB", TE_BODY_MERCURY, TE_FMT_CHEB_3D, 1},
-    {"VENUCHEB", TE_BODY_VENUS, TE_FMT_CHEB_3D, 1},
-    {"EMB_CHEB", TE_BODY_EMB, TE_FMT_CHEB_3D, 1},
-    {"MARSCHEB", TE_BODY_MARS, TE_FMT_CHEB_3D, 1},
-    {"JUPTCHEB", TE_BODY_JUPITER, TE_FMT_CHEB_3D, 1},
-    {"SATRCHEB", TE_BODY_SATURN, TE_FMT_CHEB_3D, 1},
-    {"URANCHEB", TE_BODY_URANUS, TE_FMT_CHEB_3D, 1},
-    {"NEPTCHEB", TE_BODY_NEPTUNE, TE_FMT_CHEB_3D, 1},
-    {"PLUTCHEB", TE_BODY_PLUTO, TE_FMT_CHEB_3D, 1},
-    {"MOONCHEB", TE_BODY_MOON_GEO, TE_FMT_CHEB_3D, 1},
-    {"SUN_CHEB", TE_BODY_SUN, TE_FMT_CHEB_3D, 1},
-    {"NUT_CHEB", TE_BODY_NUTATION, TE_FMT_CHEB_2D, 1},
-    {"LIBRCHEB", TE_BODY_LIBRATION, TE_FMT_CHEB_3D, 1},
-
-    {"MERCPOIS", TE_BODY_MERCURY, TE_FMT_POIS_INNER, 0},
-    {"VENUPOIS", TE_BODY_VENUS, TE_FMT_POIS_INNER, 0},
-    {"EMB_POIS", TE_BODY_EMB, TE_FMT_POIS_INNER, 0},
-    {"MARSPOIS", TE_BODY_MARS, TE_FMT_POIS_INNER, 0},
-    {"JUPTPOIS", TE_BODY_JUPITER, TE_FMT_POIS_OUTER, 0},
-    {"SATRPOIS", TE_BODY_SATURN, TE_FMT_POIS_OUTER, 0},
-    {"URANPOIS", TE_BODY_URANUS, TE_FMT_POIS_OUTER, 0},
-    {"NEPTPOIS", TE_BODY_NEPTUNE, TE_FMT_POIS_OUTER, 0},
-    {"PLUTPOIS", TE_BODY_PLUTO, TE_FMT_POIS_OUTER, 0},
-    {"MOONPOIS", TE_BODY_MOON_GEO, TE_FMT_POIS_MOON, 0},
-    {"SUN_POIS", TE_BODY_SUN, TE_FMT_POIS_SUN, 0},
-    {"NUT_POIS", TE_BODY_NUTATION, TE_FMT_POIS_NUT, 0},
-    {"LIBRPOIS", TE_BODY_LIBRATION, TE_FMT_POIS_LIBR, 0}};
-
-static const MagicEntry *find_standalone_magic(const char magic[8]) {
-  size_t n = sizeof(STANDALONE_MAGICS) / sizeof(STANDALONE_MAGICS[0]);
-  for (size_t i = 0; i < n; ++i) {
-    if (memcmp(magic, STANDALONE_MAGICS[i].magic, 8) == 0)
-      return &STANDALONE_MAGICS[i];
-  }
-  return NULL;
-}
-
 /* Release all heap buffers owned by one mounted slot and reset to zero */
 static void free_slot(TeSlot *s) {
   free(s->cheb_ram);
@@ -425,7 +279,7 @@ static int validate_freq_cols(uint32_t poly_deg, uint32_t n_freqs,
  *     streaming cache (`per_blk` doubles).
  */
 static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
-                            uint64_t byte_size, const MagicEntry *me,
+                            uint64_t byte_size, const TeCatalogEntry *me,
                             int load_cheb_in_ram, TeSlot *s) {
   memset(s, 0, sizeof(*s));
   s->cheb_cached_blk = -1;
@@ -919,10 +773,9 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
   eph->impl->jpl_cached_rec = -1;
 
   /* Case 1: Combined TE441c / TE441p bundle */
-  const char magic_c[8] = {'T', 'E', '4', '4', '1', 'C', '\0', '\0'};
-  const char magic_p[8] = {'T', 'E', '4', '4', '1', 'P', '\0', '\0'};
-  if (memcmp(magic, magic_c, 8) == 0 || memcmp(magic, magic_p, 8) == 0) {
-    int is_cheb_bundle = (memcmp(magic, magic_c, 8) == 0);
+  if (memcmp(magic, TE_MAGIC_BUNDLE_CHEB, 8) == 0 ||
+      memcmp(magic, TE_MAGIC_BUNDLE_POIS, 8) == 0) {
+    int is_cheb_bundle = (memcmp(magic, TE_MAGIC_BUNDLE_CHEB, 8) == 0);
     TeContainerHeader ch;
     if (bs_read_at(src, 0ULL, &ch, sizeof(ch)) != 0) {
       te_close(eph);
@@ -987,7 +840,7 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
         bs_close(src);
         return -2;
       }
-      const MagicEntry *me = find_standalone_magic(toc[i].payload_magic);
+      const TeCatalogEntry *me = te_catalog_find_magic(toc[i].payload_magic);
       if (!me || (uint32_t)me->body_id != toc[i].body_id ||
           toc[i].format_kind != (uint32_t)me->fmt ||
           (me->is_cheb != 0) != (is_cheb_bundle != 0)) {
@@ -1030,7 +883,7 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
 
   /* Case 2: Any of the 26 standalone per-body Chebyshev or Poisson .bin files
    */
-  const MagicEntry *me = find_standalone_magic(magic);
+  const TeCatalogEntry *me = te_catalog_find_magic(magic);
   if (me) {
     int load_cheb_in_ram =
         (mode == TE_LOAD_MEMORY) ||
