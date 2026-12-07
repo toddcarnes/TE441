@@ -128,6 +128,7 @@ if(TE441_BUILD_GENERATORS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generato
         get_filename_component(gen_name "${gen_src}" NAME_WE)
         add_executable(${gen_name} "${gen_src}")
         target_compile_features(${gen_name} PRIVATE c_std_17)
+        target_link_libraries(${gen_name} PRIVATE te441)
         te441_apply_warnings(${gen_name})
         if(NOT MSVC)
             target_compile_options(${gen_name} PRIVATE -Wno-unused-result)

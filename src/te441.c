@@ -1126,6 +1126,76 @@ static void eval_poly_set(const double *coeffs, uint32_t n_polys, size_t stride,
 }
 
 /*
+ * Accumulate one periodic Poisson term of degree `deg` in normalized time `tau`
+ * across `n_comp` rows of `coeffs` (row stride `stride`), advancing `*col` by
+ * `2 * (deg + 1)`. When `dvals != NULL`, also accumulates d/dt_yr.
+ */
+static void accum_poisson_term(const double *coeffs, int n_comp,
+                               uint32_t stride, uint32_t *col, uint32_t deg,
+                               double ang, double dang, double tau,
+                               double inv_half, double *vals, double *dvals) {
+  double c = cos(ang), s_v = sin(ang);
+  double mp = 1.0, mp_prev = 0.0;
+  uint32_t cur = *col;
+  for (uint32_t m = 0; m <= deg; ++m) {
+    double tc = mp * c, ts = mp * s_v;
+    if (dvals) {
+      double dm = (m > 0) ? ((double)m * mp_prev * inv_half) : 0.0;
+      double dtc = dm * c - dang * ts, dts = dm * s_v + dang * tc;
+      for (int e = 0; e < n_comp; ++e) {
+        const double *row = &coeffs[(size_t)e * stride + cur];
+        vals[e] += row[0] * tc + row[1] * ts;
+        dvals[e] += row[0] * dtc + row[1] * dts;
+      }
+    } else {
+      for (int e = 0; e < n_comp; ++e) {
+        const double *row = &coeffs[(size_t)e * stride + cur];
+        vals[e] += row[0] * tc + row[1] * ts;
+      }
+    }
+    cur += 2u;
+    mp_prev = mp;
+    mp *= tau;
+  }
+  *col = cur;
+}
+
+/*
+ * Build the equinoctial orthonormal basis (f, g[, w]) from inclination
+ * variables (q, p) and optional time derivatives (df, dg[, dw]).
+ */
+static void eval_equinoctial_triad(double q, double p, double dq, double dp,
+                                   double f[3], double g[3], double w[3],
+                                   double df[3], double dg[3], double dw[3]) {
+  double inv_s2 = 1.0 / (1.0 + q * q + p * p);
+  f[0] = (1.0 + q * q - p * p) * inv_s2;
+  f[1] = (2.0 * q * p) * inv_s2;
+  f[2] = (-2.0 * p) * inv_s2;
+  g[0] = (2.0 * q * p) * inv_s2;
+  g[1] = (1.0 - q * q + p * p) * inv_s2;
+  g[2] = (2.0 * q) * inv_s2;
+  if (w) {
+    w[0] = (2.0 * p) * inv_s2;
+    w[1] = (-2.0 * q) * inv_s2;
+    w[2] = (1.0 - q * q - p * p) * inv_s2;
+  }
+  if (df && dg) {
+    double ds2 = 2.0 * (q * dq + p * dp);
+    df[0] = (2.0 * (q * dq - p * dp) - f[0] * ds2) * inv_s2;
+    df[1] = (2.0 * (dq * p + q * dp) - f[1] * ds2) * inv_s2;
+    df[2] = (-2.0 * dp - f[2] * ds2) * inv_s2;
+    dg[0] = (2.0 * (dq * p + q * dp) - g[0] * ds2) * inv_s2;
+    dg[1] = (2.0 * (p * dp - q * dq) - g[1] * ds2) * inv_s2;
+    dg[2] = (2.0 * dq - g[2] * ds2) * inv_s2;
+    if (w && dw) {
+      dw[0] = (2.0 * dp - w[0] * ds2) * inv_s2;
+      dw[1] = (-2.0 * dq - w[1] * ds2) * inv_s2;
+      dw[2] = (-ds2 - w[2] * ds2) * inv_s2;
+    }
+  }
+}
+
+/*
  * Evaluate an equinoctial Poisson series for planets (outer SSB or inner
  * heliocentric + Sun reflex):
  *   1. Sum secular polynomial + Poisson terms in normalized time
@@ -1162,30 +1232,8 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   uint32_t col = s->poly_deg + 1u;
   for (uint32_t i = 0; i < s->n_freqs; ++i) {
     double w = TWO_PI * s->freqs[i].freq_cy_yr;
-    double ang = w * t_yr;
-    double c = cos(ang), s_v = sin(ang);
-    uint32_t deg = s->freqs[i].deg;
-    double mp = 1.0, mp_prev = 0.0;
-    for (uint32_t m = 0; m <= deg; ++m) {
-      double tc = mp * c, ts = mp * s_v;
-      if (vel_kms) {
-        double dm = (m > 0) ? ((double)m * mp_prev * inv_half) : 0.0;
-        double dtc = dm * c - w * ts, dts = dm * s_v + w * tc;
-        for (int e = 0; e < 6; ++e) {
-          const double *row = &s->coeffs[(size_t)e * n_cols + col];
-          elem[e] += row[0] * tc + row[1] * ts;
-          delem[e] += row[0] * dtc + row[1] * dts;
-        }
-      } else {
-        for (int e = 0; e < 6; ++e) {
-          const double *row = &s->coeffs[(size_t)e * n_cols + col];
-          elem[e] += row[0] * tc + row[1] * ts;
-        }
-      }
-      col += 2u;
-      mp_prev = mp;
-      mp *= tau;
-    }
+    accum_poisson_term(s->coeffs, 6, n_cols, &col, s->freqs[i].deg, w * t_yr, w,
+                       tau, inv_half, elem, vel_kms ? delem : NULL);
   }
 
   /* Step 2: Convert equinoctial elements to J2000 mean ecliptic Cartesian */
@@ -1215,12 +1263,9 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   double uY = (1.0 - k_eq * k_eq * b) * sF + hkb * cF - h_eq;
   double X1 = a_km * uX, Y1 = a_km * uY;
 
-  double inv_s2 = 1.0 / (1.0 + q_eq * q_eq + p_eq * p_eq);
-  double f_vec[3] = {(1.0 + q_eq * q_eq - p_eq * p_eq) * inv_s2,
-                     (2.0 * q_eq * p_eq) * inv_s2, (-2.0 * p_eq) * inv_s2};
-  double g_vec[3] = {(2.0 * q_eq * p_eq) * inv_s2,
-                     (1.0 - q_eq * q_eq + p_eq * p_eq) * inv_s2,
-                     (2.0 * q_eq) * inv_s2};
+  double f_vec[3], g_vec[3], df_vec[3], dg_vec[3];
+  eval_equinoctial_triad(q_eq, p_eq, delem[4], delem[5], f_vec, g_vec, NULL,
+                         vel_kms ? df_vec : NULL, vel_kms ? dg_vec : NULL, NULL);
   double rx = X1 * f_vec[0] + Y1 * g_vec[0];
   double ry = X1 * f_vec[1] + Y1 * g_vec[1];
   double rz = X1 * f_vec[2] + Y1 * g_vec[2];
@@ -1231,7 +1276,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
   /* Step 4: Exact analytical chain-rule velocity (km/yr -> km/s) */
   if (vel_kms) {
     double da_km = delem[0] * TE441_DE441_AU_KM, dlam = delem[1] * DEG_TO_RAD;
-    double dk = delem[2], dh = delem[3], dq = delem[4], dp = delem[5];
+    double dk = delem[2], dh = delem[3];
     double dF = (dlam + dk * sF - dh * cF) / (1.0 - k_eq * cF - h_eq * sF);
     double ds_e = -(k_eq * dk + h_eq * dh) / s_e;
     double db = -b * b * ds_e;
@@ -1244,15 +1289,6 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
                  dh;
     double dX1 = da_km * uX + a_km * duX;
     double dY1 = da_km * uY + a_km * duY;
-    double ds2 = 2.0 * (q_eq * dq + p_eq * dp);
-    double df_vec[3] = {
-        (2.0 * (q_eq * dq - p_eq * dp) - f_vec[0] * ds2) * inv_s2,
-        (2.0 * (dq * p_eq + q_eq * dp) - f_vec[1] * ds2) * inv_s2,
-        (-2.0 * dp - f_vec[2] * ds2) * inv_s2};
-    double dg_vec[3] = {
-        (2.0 * (dq * p_eq + q_eq * dp) - g_vec[0] * ds2) * inv_s2,
-        (2.0 * (p_eq * dp - q_eq * dq) - g_vec[1] * ds2) * inv_s2,
-        (2.0 * dq - g_vec[2] * ds2) * inv_s2};
     double vx =
         dX1 * f_vec[0] + X1 * df_vec[0] + dY1 * g_vec[0] + Y1 * dg_vec[0];
     double vy =
@@ -1271,29 +1307,8 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
     col = s->sun_poly_deg + 1u;
     for (uint32_t i = 0; i < s->n_sun_freqs; ++i) {
       double w = TWO_PI * s->sun_freqs[i].freq_cy_yr;
-      double ang = w * t_yr, c = cos(ang), s_v = sin(ang);
-      uint32_t deg = s->sun_freqs[i].deg;
-      double mp = 1.0, mp_prev = 0.0;
-      for (uint32_t m = 0; m <= deg; ++m) {
-        double tc = mp * c, ts = mp * s_v;
-        if (vel_kms) {
-          double dm = (m > 0) ? ((double)m * mp_prev * inv_half) : 0.0;
-          double dtc = dm * c - w * ts, dts = dm * s_v + w * tc;
-          for (int a = 0; a < 3; ++a) {
-            const double *row = &s->sun_coeffs[(size_t)a * sc + col];
-            sp[a] += row[0] * tc + row[1] * ts;
-            sv[a] += row[0] * dtc + row[1] * dts;
-          }
-        } else {
-          for (int a = 0; a < 3; ++a) {
-            const double *row = &s->sun_coeffs[(size_t)a * sc + col];
-            sp[a] += row[0] * tc + row[1] * ts;
-          }
-        }
-        col += 2u;
-        mp_prev = mp;
-        mp *= tau;
-      }
+      accum_poisson_term(s->sun_coeffs, 3, sc, &col, s->sun_freqs[i].deg,
+                         w * t_yr, w, tau, inv_half, sp, vel_kms ? sv : NULL);
     }
     for (int a = 0; a < 3; ++a) {
       pos_km[a] += sp[a];
@@ -1370,47 +1385,24 @@ static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
     double ang = (double)t->iD * args[0] + (double)t->il * args[1] +
                  (double)t->ilp * args[2] + (double)t->iF * args[3] +
                  (double)t->iW * args[4] + TWO_PI * t->extra_freq_cy_yr * t_yr;
-    double c = cos(ang), sv = sin(ang), dang = 0.0;
+    double dang = 0.0;
     if (vel_kms) {
       dang = (double)t->iD * dargs[0] + (double)t->il * dargs[1] +
              (double)t->ilp * dargs[2] + (double)t->iF * dargs[3] +
              (double)t->iW * dargs[4] + TWO_PI * t->extra_freq_cy_yr;
     }
-    double mp = 1.0, mp_prev = 0.0;
-    for (uint32_t m = 0; m <= t->deg; ++m) {
-      double tc = mp * c, ts = mp * sv;
-      if (vel_kms) {
-        double dm = (m > 0) ? ((double)m * mp_prev * inv_half) : 0.0;
-        double dtc = dm * c - dang * ts, dts = dm * sv + dang * tc;
-        for (int e = 0; e < 3; ++e) {
-          const double *row = &s->coeffs[(size_t)e * nc + col];
-          sph[e] += row[0] * tc + row[1] * ts;
-          dsph[e] += row[0] * dtc + row[1] * dts;
-        }
-      } else {
-        for (int e = 0; e < 3; ++e) {
-          const double *row = &s->coeffs[(size_t)e * nc + col];
-          sph[e] += row[0] * tc + row[1] * ts;
-        }
-      }
-      col += 2u;
-      mp_prev = mp;
-      mp *= tau;
-    }
+    accum_poisson_term(s->coeffs, 3, nc, &col, t->deg, ang, dang, tau, inv_half,
+                       sph, vel_kms ? dsph : NULL);
   }
 
   double lon = args[4] + sph[0], lat = sph[1], r = sph[2];
   double cB = cos(lat), sB = sin(lat), cL = cos(lon), sL = sin(lon);
   double xd = r * cB * cL, yd = r * cB * sL, zd = r * sB;
 
-  double qE = args[5], pE = args[6];
-  double inv_s2 = 1.0 / (1.0 + qE * qE + pE * pE);
-  double f_vec[3] = {(1.0 + qE * qE - pE * pE) * inv_s2,
-                     (2.0 * qE * pE) * inv_s2, (-2.0 * pE) * inv_s2};
-  double g_vec[3] = {(2.0 * qE * pE) * inv_s2,
-                     (1.0 - qE * qE + pE * pE) * inv_s2, (2.0 * qE) * inv_s2};
-  double w_vec[3] = {(2.0 * pE) * inv_s2, (-2.0 * qE) * inv_s2,
-                     (1.0 - qE * qE - pE * pE) * inv_s2};
+  double f_vec[3], g_vec[3], w_vec[3], df_vec[3], dg_vec[3], dw_vec[3];
+  eval_equinoctial_triad(args[5], args[6], dargs[5], dargs[6], f_vec, g_vec,
+                         w_vec, vel_kms ? df_vec : NULL,
+                         vel_kms ? dg_vec : NULL, vel_kms ? dw_vec : NULL);
 
   double rx = xd * f_vec[0] + yd * g_vec[0] + zd * w_vec[0];
   double ry = xd * f_vec[1] + yd * g_vec[1] + zd * w_vec[1];
@@ -1423,16 +1415,6 @@ static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
     double vxd = dr * cB * cL - r * sB * cL * dlat - r * cB * sL * dlon;
     double vyd = dr * cB * sL - r * sB * sL * dlat + r * cB * cL * dlon;
     double vzd = dr * sB + r * cB * dlat;
-    double dqE = dargs[5], dpE = dargs[6], ds2 = 2.0 * (qE * dqE + pE * dpE);
-    double df_vec[3] = {(2.0 * (qE * dqE - pE * dpE) - f_vec[0] * ds2) * inv_s2,
-                        (2.0 * (dqE * pE + qE * dpE) - f_vec[1] * ds2) * inv_s2,
-                        (-2.0 * dpE - f_vec[2] * ds2) * inv_s2};
-    double dg_vec[3] = {(2.0 * (dqE * pE + qE * dpE) - g_vec[0] * ds2) * inv_s2,
-                        (2.0 * (pE * dpE - qE * dqE) - g_vec[1] * ds2) * inv_s2,
-                        (2.0 * dqE - g_vec[2] * ds2) * inv_s2};
-    double dw_vec[3] = {(2.0 * dpE - w_vec[0] * ds2) * inv_s2,
-                        (-2.0 * dqE - w_vec[1] * ds2) * inv_s2,
-                        (-ds2 - w_vec[2] * ds2) * inv_s2};
     double vx = vxd * f_vec[0] + xd * df_vec[0] + vyd * g_vec[0] +
                 yd * dg_vec[0] + vzd * w_vec[0] + zd * dw_vec[0];
     double vy = vxd * f_vec[1] + xd * df_vec[1] + vyd * g_vec[1] +
@@ -1470,33 +1452,14 @@ static int eval_nut_poisson(const TeSlot *s, double jed, double nut_rad[2],
     double ang = (double)t->il * args[0] + (double)t->ilp * args[1] +
                  (double)t->iF * args[2] + (double)t->iD * args[3] +
                  (double)t->iOm * args[4];
-    double c = cos(ang), sv = sin(ang), dang = 0.0;
+    double dang = 0.0;
     if (rate_rads) {
       dang = (double)t->il * dargs[0] + (double)t->ilp * dargs[1] +
              (double)t->iF * dargs[2] + (double)t->iD * dargs[3] +
              (double)t->iOm * dargs[4];
     }
-    double mp = 1.0, mp_prev = 0.0;
-    for (uint32_t m = 0; m <= t->deg; ++m) {
-      double tc = mp * c, ts = mp * sv;
-      if (rate_rads) {
-        double dm = (m > 0) ? ((double)m * mp_prev * inv_half) : 0.0;
-        double dtc = dm * c - dang * ts, dts = dm * sv + dang * tc;
-        for (int e = 0; e < 2; ++e) {
-          const double *row = &s->coeffs[(size_t)e * nc + col];
-          v[e] += row[0] * tc + row[1] * ts;
-          dv[e] += row[0] * dtc + row[1] * dts;
-        }
-      } else {
-        for (int e = 0; e < 2; ++e) {
-          const double *row = &s->coeffs[(size_t)e * nc + col];
-          v[e] += row[0] * tc + row[1] * ts;
-        }
-      }
-      col += 2u;
-      mp_prev = mp;
-      mp *= tau;
-    }
+    accum_poisson_term(s->coeffs, 2, nc, &col, t->deg, ang, dang, tau, inv_half,
+                       v, rate_rads ? dv : NULL);
   }
   nut_rad[0] = v[0];
   nut_rad[1] = v[1];
@@ -1535,33 +1498,14 @@ static int eval_libr_poisson(const TeSlot *s, double jed, double euler_rad[3],
     double ang = (double)t->iD * args[0] + (double)t->il * args[1] +
                  (double)t->ilp * args[2] + (double)t->iF * args[3] +
                  (double)t->iW * args[4] + TWO_PI * t->extra_freq_cy_yr * t_yr;
-    double c = cos(ang), sv = sin(ang), dang = 0.0;
+    double dang = 0.0;
     if (rate_rads) {
       dang = (double)t->iD * dargs[0] + (double)t->il * dargs[1] +
              (double)t->ilp * dargs[2] + (double)t->iF * dargs[3] +
              (double)t->iW * dargs[4] + TWO_PI * t->extra_freq_cy_yr;
     }
-    double mp = 1.0, mp_prev = 0.0;
-    for (uint32_t m = 0; m <= t->deg; ++m) {
-      double tc = mp * c, ts = mp * sv;
-      if (rate_rads) {
-        double dm = (m > 0) ? ((double)m * mp_prev * inv_half) : 0.0;
-        double dtc = dm * c - dang * ts, dts = dm * sv + dang * tc;
-        for (int e = 0; e < 3; ++e) {
-          const double *row = &s->coeffs[(size_t)e * nc + col];
-          v[e] += row[0] * tc + row[1] * ts;
-          dv[e] += row[0] * dtc + row[1] * dts;
-        }
-      } else {
-        for (int e = 0; e < 3; ++e) {
-          const double *row = &s->coeffs[(size_t)e * nc + col];
-          v[e] += row[0] * tc + row[1] * ts;
-        }
-      }
-      col += 2u;
-      mp_prev = mp;
-      mp *= tau;
-    }
+    accum_poisson_term(s->coeffs, 3, nc, &col, t->deg, ang, dang, tau, inv_half,
+                       v, rate_rads ? dv : NULL);
   }
   euler_rad[0] = v[0];
   euler_rad[1] = v[1];

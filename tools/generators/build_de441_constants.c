@@ -32,62 +32,48 @@
  * header and source files with round-trip-exact IEEE-754 double literals.
  */
 
-#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "te441.h"
 #include "gen_mkdir.h"
-
-#define REC_DOUBLES 1018
-#define REC_BYTES   (REC_DOUBLES * (int64_t)sizeof(double))
-
-/* Strip trailing spaces from fixed 6-char JPL DE441 constant names. */
-static void trim_right(char *s) {
-    size_t n = strlen(s);
-    while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
-}
 
 int main(int argc, char **argv) {
     const char *eph_path = (argc > 1) ? argv[1] : "DE441.eph";
     const char *hdr_path = (argc > 2) ? argv[2] : "include/de441_constants.h";
     const char *src_path = (argc > 3) ? argv[3] : "src/de441_constants.c";
 
-    /* Read JPL DE441 Record 0 (metadata & constant names) and Record 1 (values). */
-    FILE *fp = fopen(eph_path, "rb");
-    if (!fp) { perror("open DE441.eph"); return 1; }
-
-    unsigned char rec0[REC_BYTES];
-    double cvals[REC_DOUBLES];
-    if (fread(rec0, 1, REC_BYTES, fp) != REC_BYTES ||
-        fread(cvals, sizeof(double), REC_DOUBLES, fp) != REC_DOUBLES) {
-        fprintf(stderr, "Failed to read DE441 Records 0-1\n");
-        fclose(fp);
-        return 1;
-    }
-    fclose(fp);
-
-    double ss[3], au, emrat;
-    int32_t ncon, denum;
-    memcpy(ss,     rec0 + 2652, 24);
-    memcpy(&ncon,  rec0 + 2676, 4);
-    memcpy(&au,    rec0 + 2680, 8);
-    memcpy(&emrat, rec0 + 2688, 8);
-    memcpy(&denum, rec0 + 2840, 4);
-
-    if (ncon <= 0 || ncon > REC_DOUBLES) {
-        fprintf(stderr, "Unexpected ncon=%d\n", ncon);
+    /* Read header metadata and all exact constants dynamically via te441. */
+    TeEph eph = {0};
+    if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
+        fprintf(stderr, "Failed to open %s via te441\n", eph_path);
         return 1;
     }
 
-    /* Extract 6-char constant names: first 400 at byte 252, overflow at 2856. */
-    char names[REC_DOUBLES][8];
-    for (int i = 0; i < ncon; ++i) {
-        if (i < 400) memcpy(names[i], rec0 + 252 + i * 6, 6);
-        else         memcpy(names[i], rec0 + 2856 + (i - 400) * 6, 6);
-        names[i][6] = '\0';
-        trim_right(names[i]);
+    size_t ncon_sz = te_const_count(&eph);
+    if (ncon_sz == 0) {
+        fprintf(stderr, "No constants found in %s\n", eph_path);
+        te_close(&eph);
+        return 1;
+    }
+    int ncon = (int)ncon_sz;
+    int32_t denum = eph.info.jpl_denum;
+    double t_start = eph.info.t_start;
+    double t_end   = eph.info.t_end;
+    double au      = eph.info.au_km;
+    double emrat   = eph.info.emrat;
+    double granule = 32.0;
+    if (eph.info.kind == TE_FILE_JPL_DE) {
+        FILE *fp = fopen(eph_path, "rb");
+        if (fp) {
+            if (fseek(fp, 2668L, SEEK_SET) == 0) {
+                double g = 0.0;
+                if (fread(&g, sizeof(double), 1, fp) == 1 && g > 0.0) granule = g;
+            }
+            fclose(fp);
+        }
     }
 
     static const char MIT_HEADER[] =
@@ -145,7 +131,7 @@ int main(int argc, char **argv) {
         "#define DE441_GRANULE_D  ((double)%.17g)\n"
         "#define DE441_AU_KM      ((double)%.17g)\n"
         "#define DE441_EMRAT      ((double)%.17g)\n\n",
-        ncon, denum, ncon, ss[0], ss[1], ss[2], au, emrat);
+        ncon, denum, ncon, t_start, t_end, granule, au, emrat);
 
     /* Emit convenience #defines for key astronomical constants */
     const char *featured[] = {
@@ -154,11 +140,9 @@ int main(int argc, char **argv) {
     };
     fprintf(hf, "/* Convenience macros for primary astronomical & planetary constants */\n");
     for (size_t f = 0; f < sizeof(featured)/sizeof(featured[0]); ++f) {
-        for (int i = 0; i < ncon; ++i) {
-            if (strcmp(names[i], featured[f]) == 0) {
-                fprintf(hf, "#define DE441_CONST_%-6s ((double)%.17g)\n", names[i], cvals[i]);
-                break;
-            }
+        double v = 0.0;
+        if (te_const_find(&eph, featured[f], &v) == 0) {
+            fprintf(hf, "#define DE441_CONST_%-6s ((double)%.17g)\n", featured[f], v);
         }
     }
 
@@ -197,8 +181,9 @@ int main(int argc, char **argv) {
         ncon, ncon);
 
     for (int i = 0; i < ncon; ++i) {
+        const TeConstEntry *ce = te_const_at(&eph, (size_t)i);
         fprintf(sf, "    { \"%s\", %.17g }%s\n",
-                names[i], cvals[i], (i + 1 < ncon) ? "," : "");
+                ce->name, ce->value, (i + 1 < ncon) ? "," : "");
     }
 
     fprintf(sf,
@@ -221,6 +206,7 @@ int main(int argc, char **argv) {
         "    return -1;\n"
         "}\n");
     fclose(sf);
+    te_close(&eph);
 
     printf("Generated %s and %s (%d exact constants).\n", hdr_path, src_path, ncon);
     return 0;
