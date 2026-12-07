@@ -81,6 +81,28 @@ if(TE441_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_te441.c"
     add_test(NAME te441_suite COMMAND test_te441 "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
+# ---- Shared Chebyshev builder library (used by CLI generator & CTest) ----
+if((TE441_BUILD_GENERATORS OR TE441_BUILD_TESTS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators/cheb_builder.c")
+    add_library(cheb_builder STATIC
+        tools/generators/cheb_builder.c
+    )
+    target_compile_features(cheb_builder PUBLIC c_std_17)
+    target_include_directories(cheb_builder PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(cheb_builder PUBLIC te441)
+    te441_apply_warnings(cheb_builder)
+endif()
+
+if(TE441_BUILD_TESTS AND TARGET cheb_builder AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generators.c")
+    add_executable(test_generators tests/test_generators.c)
+    target_compile_features(test_generators PRIVATE c_std_17)
+    target_link_libraries(test_generators PRIVATE cheb_builder te441)
+    te441_apply_warnings(test_generators)
+    add_test(NAME te441_generators COMMAND test_generators)
+endif()
+
 # ---- Optional bundle packer tool ----
 if((TE441_BUILD_TOOLS OR TE441_BUILD_GENERATORS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_te441.c")
     add_executable(pack_te441 tools/pack_te441.c)
@@ -90,37 +112,30 @@ if((TE441_BUILD_TOOLS OR TE441_BUILD_GENERATORS) AND EXISTS "${CMAKE_CURRENT_SOU
     te441_apply_warnings(pack_te441)
 endif()
 
-# ---- Optional full suite of 27 DE441 generators (outputs to data/) ----
+# ---- Optional DE441 generators (outputs to data/) ----
 if(TE441_BUILD_GENERATORS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators")
     find_package(OpenMP)
 
+    # Unified Chebyshev generator CLI (replaces 13 per-body build_*_cheb.c files)
+    add_executable(build_te441_cheb tools/generators/build_te441_cheb.c)
+    target_compile_features(build_te441_cheb PRIVATE c_std_17)
+    target_link_libraries(build_te441_cheb PRIVATE cheb_builder te441)
+    te441_apply_warnings(build_te441_cheb)
+
     set(TE441_GENERATOR_SOURCES
         tools/generators/build_de441_constants.c
-        tools/generators/build_mercury_cheb.c
         tools/generators/build_mercury_poisson.c
-        tools/generators/build_venus_cheb.c
         tools/generators/build_venus_poisson.c
-        tools/generators/build_emb_cheb.c
         tools/generators/build_emb_poisson.c
-        tools/generators/build_mars_cheb.c
         tools/generators/build_mars_poisson.c
-        tools/generators/build_jupiter_cheb.c
         tools/generators/build_jupiter_poisson.c
-        tools/generators/build_saturn_cheb.c
         tools/generators/build_saturn_poisson.c
-        tools/generators/build_uranus_cheb.c
         tools/generators/build_uranus_poisson.c
-        tools/generators/build_neptune_cheb.c
         tools/generators/build_neptune_poisson.c
-        tools/generators/build_pluto_cheb.c
         tools/generators/build_pluto_poisson.c
-        tools/generators/build_moon_cheb.c
         tools/generators/build_moon_poisson.c
-        tools/generators/build_sun_cheb.c
         tools/generators/gen_sun_poisson.c
-        tools/generators/build_nutation_cheb.c
         tools/generators/build_nutation_poisson.c
-        tools/generators/build_libration_cheb.c
         tools/generators/build_libration_poisson.c
     )
 
