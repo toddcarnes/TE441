@@ -56,16 +56,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gen_math.h"
 #include "gen_mkdir.h"
-
-/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
-static int seek64(FILE *fp, int64_t off, int origin) {
-#if defined(_WIN32)
-    return _fseeki64(fp, off, origin);
-#else
-    return fseeko(fp, (off_t)off, origin);
-#endif
-}
+#include "te441.h"
+#include "te441_format.h"
 
 #ifdef _OPENMP
   #include <omp.h>
@@ -75,14 +69,6 @@ static int seek64(FILE *fp, int64_t off, int origin) {
   #define M_PI 3.14159265358979323846264338327950288
 #endif
 
-#define REC_DOUBLES     1018
-#define REC_BYTES       (REC_DOUBLES * (int64_t)sizeof(double))
-#define DE_VENUS_INDEX  1
-#define DE_EMB_INDEX    2
-#define DE_MARS_INDEX   3
-#define DE_JUPITER_INDEX 4
-#define DE_SATURN_INDEX 5
-#define DE_SUN_INDEX    10
 #define SEC_PER_DAY     86400.0
 #define JULIAN_YEAR     365.25
 #define SEC_PER_JYR     (JULIAN_YEAR * SEC_PER_DAY)
@@ -98,108 +84,8 @@ static int seek64(FILE *fp, int64_t off, int origin) {
 #define PRUNE_THRESH_AS 0.020
 #define MAX_TERMS       2400
 
-typedef struct {
-    char     magic[8];      /* "LIBRPOIS" */
-    uint32_t version;       /* 1 */
-    uint32_t arg_poly_deg;  /* 12 */
-    uint32_t poly_deg;      /* 6 */
-    uint32_t n_terms;
-    uint32_t n_cols;
-    uint32_t reserved;      /* 0 */
-    double   t_start;
-    double   t_end;
-    double   t_mid;
-    double   t_half_yr;
-} LibrPoissonHeader;
-
-typedef struct {
-    int8_t   iD;
-    int8_t   il;
-    int8_t   ilp;
-    int8_t   iF;
-    int8_t   iW;
-    uint8_t  deg;
-    uint16_t reserved;
-    double   extra_freq_cy_yr;
-} LibrPoissonTerm;
-
-_Static_assert(sizeof(LibrPoissonHeader) == 64, "LibrPoissonHeader must be 64 bytes");
-_Static_assert(sizeof(LibrPoissonTerm) == 16, "LibrPoissonTerm must be 16 bytes");
-
-/* Read moon_poisson.bin header to reuse its exact DE441 degree-12 (D, l, l', F, W1) */
-typedef struct {
-    char     magic[8];
-    uint32_t version, arg_poly_deg, poly_deg, n_terms, n_cols, reserved;
-    double   t_start, t_end, t_mid, t_half_yr;
-} MoonPoisHdr;
-
-static const double ICRF_TO_J2000_ECLIP[3][3] = {
-    {  9.9999999999999423e-01, -7.0782797441991980e-08,  8.0561489389971497e-08 },
-    {  3.2896444238031943e-08,  9.1748212991456968e-01,  3.9777699944494449e-01 },
-    { -1.0206949565339592e-07, -3.9777699944493955e-01,  9.1748212991456679e-01 }
-};
-
-/* Evaluate one body or series from an already-loaded 32-day JPL DE441 record. */
-static void eval_de441_comp(const double *rec, const int32_t ipt[3], int ncomp, double granule,
-                            double dt, double *val, double *rate) {
-    int offset = ipt[0] - 1, ncoeff = ipt[1], nsub = ipt[2];
-    double sub_len = granule / (double)nsub;
-    int sub_idx = (int)floor(dt / sub_len);
-    if (sub_idx < 0) sub_idx = 0;
-    if (sub_idx >= nsub) sub_idx = nsub - 1;
-    double x = (2.0 * (dt - sub_idx * sub_len) / sub_len) - 1.0;
-    if (x < -1.0) x = -1.0;
-    if (x > 1.0) x = 1.0;
-    double vscale = 2.0 / (sub_len * SEC_PER_DAY), two_x = 2.0 * x;
-    int base = offset + sub_idx * ncomp * ncoeff;
-    for (int a = 0; a < ncomp; ++a) {
-        const double *c = &rec[base + a * ncoeff];
-        double t0 = 1.0, t1 = x, d0 = 0.0, d1 = 1.0;
-        double p = c[0] + c[1] * x, v = c[1];
-        for (int k = 2; k < ncoeff; ++k) {
-            double tk = two_x * t1 - t0;
-            double dk = 2.0 * t1 + two_x * d1 - d0;
-            p += c[k] * tk; v += c[k] * dk;
-            t0 = t1; t1 = tk; d0 = d1; d1 = dk;
-        }
-        val[a] = p;
-        if (rate) rate[a] = v * vscale;
-    }
-}
-
-/* In-place dense lower-triangular Cholesky factorization (A = L * L^T) of the normal matrix. */
-static int cholesky_factor(int n, double *A) {
-    for (int j = 0; j < n; ++j) {
-        double sum = A[(size_t)j * n + j];
-        for (int k = 0; k < j; ++k) { double v = A[(size_t)j * n + k]; sum -= v * v; }
-        if (sum <= 0.0) return -1;
-        double diag = sqrt(sum), inv_d = 1.0 / diag;
-        A[(size_t)j * n + j] = diag;
-        int i;
-        #pragma omp parallel for schedule(static) if (n - j > 128)
-        for (i = j + 1; i < n; ++i) {
-            double s = A[(size_t)i * n + j];
-            const double *ri = &A[(size_t)i * n], *rj = &A[(size_t)j * n];
-            for (int k = 0; k < j; ++k) s -= ri[k] * rj[k];
-            A[(size_t)i * n + j] = s * inv_d;
-        }
-    }
-    return 0;
-}
-
-/* Solve L * L^T * x = b via forward and backward triangular substitution. */
-static void cholesky_solve(int n, const double *L, const double *b, double *x) {
-    for (int i = 0; i < n; ++i) {
-        double s = b[i];
-        for (int k = 0; k < i; ++k) s -= L[(size_t)i * n + k] * x[k];
-        x[i] = s / L[(size_t)i * n + i];
-    }
-    for (int i = n - 1; i >= 0; --i) {
-        double s = x[i];
-        for (int k = i + 1; k < n; ++k) s -= L[(size_t)k * n + i] * x[k];
-        x[i] = s / L[(size_t)i * n + i];
-    }
-}
+typedef ArgPoisHdr   LibrPoissonHeader;
+typedef MoonLibrTerm LibrPoissonTerm;
 
 /* Fit a 1D secular polynomial in normalized time tau via least squares (Chebyshev-orthogonalized). */
 static void fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg, double *out_c) {
@@ -221,8 +107,8 @@ static void fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg,
             for (int b = 0; b <= a; ++b) ATA[a * m + b] += T[a] * T[b];
         }
     }
-    cholesky_factor(m, ATA);
-    cholesky_solve(m, ATA, ATb, c_cheb);
+    gm_cholesky_factor(m, ATA);
+    gm_cholesky_solve(m, ATA, ATb, c_cheb);
 
     double Tp[20] = {0}, Tc[20] = {0}, Tn[20] = {0};
     for (int k = 0; k < m; ++k) out_c[k] = 0.0;
@@ -246,35 +132,6 @@ static double eval_poly(const double *c, int deg, double tau, double inv_half, d
     }
     if (deriv_yr) *deriv_yr = dv;
     return val;
-}
-
-/* Measure empirical mean orbital frequency (cycles/yr) by unwrapping ecliptic longitude over 30,000 yr. */
-static double measure_planet_freq(FILE *fp, const double ss[3],
-                                  const int32_t ipt_b[3], const int32_t ipt_s[3],
-                                  int64_t max_rec, int ns) {
-    double t_start = ss[0], t_end = ss[1], t_mid = 0.5 * (t_start + t_end);
-    int64_t cached = -1; double rec[REC_DOUBLES];
-    double prev = 0.0, off = 0.0, st = 0.0, st2 = 0.0, sy = 0.0, sty = 0.0;
-    for (int i = 0; i < ns; ++i) {
-        double jed = t_start + ((double)i / (double)(ns - 1)) * (t_end - t_start);
-        double ty = (jed - t_mid) / JULIAN_YEAR;
-        int64_t r = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (r < 0) r = 0;
-        if (r > max_rec) r = max_rec;
-        if (r != cached) { seek64(fp, (2 + r) * REC_BYTES, SEEK_SET); fread(rec, sizeof(double), REC_DOUBLES, fp); cached = r; }
-        double pb[3], ps[3], rh[3], re[3];
-        eval_de441_comp(rec, ipt_b, 3, ss[2], jed - rec[0], pb, NULL);
-        eval_de441_comp(rec, ipt_s, 3, ss[2], jed - rec[0], ps, NULL);
-        for (int a = 0; a < 3; ++a) rh[a] = pb[a] - ps[a];
-        for (int a = 0; a < 3; ++a)
-            re[a] = ICRF_TO_J2000_ECLIP[a][0]*rh[0] + ICRF_TO_J2000_ECLIP[a][1]*rh[1] + ICRF_TO_J2000_ECLIP[a][2]*rh[2];
-        double lon = atan2(re[1], re[0]);
-        if (i > 0) { double dl = lon - prev; if (dl > M_PI) off -= TWO_PI; else if (dl < -M_PI) off += TWO_PI; }
-        prev = lon;
-        double cy = (lon + off) / TWO_PI;
-        st += ty; st2 += ty * ty; sy += cy; sty += ty * cy;
-    }
-    return (ns * sty - st * sy) / (ns * st2 - st * st);
 }
 
 typedef struct {
@@ -408,9 +265,9 @@ static int fit_libr_cholesky(int n_samples, int stride,
     free(starts); free(col_blk); free(y_blk); free(t_blk); free(u_blk); free(a_blk);
 
     for (int r = poly_deg + 1; r < n_cols; ++r) ATA[(size_t)r * n_cols + r] += RIDGE_ALPHA;
-    int rc = cholesky_factor(n_cols, ATA);
+    int rc = gm_cholesky_factor(n_cols, ATA);
     if (rc == 0) {
-        for (int e = 0; e < 3; ++e) cholesky_solve(n_cols, ATA, &ATb[(size_t)e*n_cols], &coeffs[(size_t)e*n_cols]);
+        for (int e = 0; e < 3; ++e) gm_cholesky_solve(n_cols, ATA, &ATb[(size_t)e*n_cols], &coeffs[(size_t)e*n_cols]);
     }
     free(ATA); free(ATb);
     if (rc != 0) { free(coeffs); return -1; }
@@ -607,66 +464,6 @@ static int hunt_peaks(int n_samples, int stride, const double *t_yr, const doubl
     return tb_out->count - before;
 }
 
-/* Independent in-builder evaluator reconstructing states and exact analytical rates for verification. */
-static void eval_libr_poisson(const LibrPoissonHeader *h, const double *arg_poly,
-                              const LibrPoissonTerm *terms, const double *coeffs,
-                              double jed, double val[3], double rate[3]) {
-    double t_yr = (jed - h->t_mid) / JULIAN_YEAR;
-    double inv_half = 1.0 / h->t_half_yr, tau = t_yr * inv_half, inv_sec = 1.0 / SEC_PER_JYR;
-    int ap_stride = (int)h->arg_poly_deg + 1;
-    double args[N_ARG_POLYS], dargs[N_ARG_POLYS];
-    for (int a = 0; a < N_ARG_POLYS; ++a) {
-        args[a] = eval_poly(&arg_poly[(size_t)a * ap_stride], (int)h->arg_poly_deg,
-                            tau, inv_half, rate ? &dargs[a] : NULL);
-    }
-    uint32_t nc = h->n_cols;
-    double v[3] = {0, 0, 0}, dv[3] = {0, 0, 0};
-    double tp = 1.0, tp_prev = 0.0;
-    for (uint32_t p = 0; p <= h->poly_deg; ++p) {
-        double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-        for (int e = 0; e < 3; ++e) {
-            double cv = coeffs[(size_t)e * nc + p];
-            v[e] += cv * tp; if (rate && p > 0) dv[e] += cv * dp;
-        }
-        tp_prev = tp; tp *= tau;
-    }
-    uint32_t col = h->poly_deg + 1;
-    for (uint32_t i = 0; i < h->n_terms; ++i) {
-        const LibrPoissonTerm *trm = &terms[i];
-        double ang = trm->iD*args[0] + trm->il*args[1] + trm->ilp*args[2] + trm->iF*args[3] + trm->iW*args[4]
-                   + TWO_PI * trm->extra_freq_cy_yr * t_yr;
-        double c = cos(ang), s = sin(ang), dang = 0.0;
-        if (rate) {
-            dang = trm->iD*dargs[0] + trm->il*dargs[1] + trm->ilp*dargs[2] + trm->iF*dargs[3] + trm->iW*dargs[4]
-                 + TWO_PI * trm->extra_freq_cy_yr;
-        }
-        double mp = 1.0, mp_prev = 0.0;
-        for (uint32_t m = 0; m <= trm->deg; ++m) {
-            double tc = mp * c, ts = mp * s;
-            if (rate) {
-                double dm = (m > 0) ? ((double)m * mp_prev * inv_half) : 0.0;
-                double dtc = dm*c - dang*ts, dts = dm*s + dang*tc;
-                for (int e = 0; e < 3; ++e) {
-                    const double *row = &coeffs[(size_t)e * nc + col];
-                    v[e] += row[0]*tc + row[1]*ts; dv[e] += row[0]*dtc + row[1]*dts;
-                }
-            } else {
-                for (int e = 0; e < 3; ++e) {
-                    const double *row = &coeffs[(size_t)e * nc + col];
-                    v[e] += row[0]*tc + row[1]*ts;
-                }
-            }
-            col += 2; mp_prev = mp; mp *= tau;
-        }
-    }
-    val[0] = v[0]; val[1] = v[1]; val[2] = args[5] + v[2];
-    if (rate) {
-        rate[0] = dv[0] * inv_sec;
-        rate[1] = dv[1] * inv_sec;
-        rate[2] = (dargs[5] + dv[2]) * inv_sec;
-    }
-}
-
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *eph_path  = (argc > 1) ? argv[1] : "DE441.eph";
@@ -679,37 +476,32 @@ int main(int argc, char **argv) {
     {
         FILE *mf = fopen(moon_path, "rb");
         if (!mf) { perror("open moon_poisson.bin"); return 1; }
-        MoonPoisHdr mh;
-        fread(&mh, sizeof(mh), 1, mf);
-        if (mh.arg_poly_deg != ARG_POLY_DEG) { fprintf(stderr, "arg_poly_deg mismatch\n"); fclose(mf); return 1; }
-        fread(arg_poly, sizeof(double), 5u * (size_t)ap_stride, mf);
+        ArgPoisHdr mh;
+        if (fread(&mh, sizeof(mh), 1, mf) != 1 || mh.arg_poly_deg != ARG_POLY_DEG ||
+            fread(arg_poly, sizeof(double), 5u * (size_t)ap_stride, mf) != 5u * (size_t)ap_stride) {
+            fprintf(stderr, "Failed to read moon_poisson.bin header/polys\n");
+            fclose(mf); return 1;
+        }
         fclose(mf);
     }
 
-    FILE *fp = fopen(eph_path, "rb");
-    if (!fp) { perror("open DE441.eph"); return 1; }
-    double ss[3]; int32_t ipt[12][3], lpt[3];
-    seek64(fp, 2652, SEEK_SET); fread(ss, sizeof(double), 3, fp);
-    seek64(fp, 2696, SEEK_SET); fread(ipt, sizeof(int32_t), 36, fp);
-    seek64(fp, 2844, SEEK_SET); fread(lpt, sizeof(int32_t), 3, fp);
+    TeEph eph = {0};
+    if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
+        fprintf(stderr, "ERROR: failed to open %s\n", eph_path);
+        return 1;
+    }
 
-    double t_start = ss[0], t_end = ss[1], t_mid = 0.5*(t_start + t_end);
+    double t_start = eph.info.t_start, t_end = eph.info.t_end, t_mid = 0.5*(t_start + t_end);
     double t_half_yr = 0.5*(t_end - t_start) / JULIAN_YEAR, span = t_end - t_start;
-    int64_t n_recs = (int64_t)llround(span / ss[2]), max_rec = n_recs - 1;
 
     /* 2. Fit smooth degree-12 Chebyshev-orthogonal trend polynomial to unwrapped psi(t) */
     printf("Step 1: Extracting smooth degree-%d trend for unwrapped psi(t)...\n", ARG_POLY_DEG);
     int n_psi = 30000;
     double *ptau = (double *)malloc((size_t)n_psi * sizeof(double));
     double *pval = (double *)malloc((size_t)n_psi * sizeof(double));
-    double rec[REC_DOUBLES]; int64_t cached = -1;
     for (int i = 0; i < n_psi; ++i) {
         double jed = t_start + ((double)i / (double)(n_psi - 1)) * span;
-        int64_t r = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (r < 0) r = 0;
-        if (r > max_rec) r = max_rec;
-        if (r != cached) { seek64(fp, (2 + r) * REC_BYTES, SEEK_SET); fread(rec, sizeof(double), REC_DOUBLES, fp); cached = r; }
-        double lv[3]; eval_de441_comp(rec, lpt, 3, ss[2], jed - rec[0], lv, NULL);
+        double lv[3]; te_eval_libration(&eph, jed, lv, NULL);
         ptau[i] = ((jed - t_mid) / JULIAN_YEAR) / t_half_yr;
         pval[i] = lv[2];
     }
@@ -717,9 +509,9 @@ int main(int argc, char **argv) {
     free(ptau); free(pval);
 
     /* Measure planetary frequencies for VGI and planetary beats */
-    double f_V = measure_planet_freq(fp, ss, ipt[DE_VENUS_INDEX],   ipt[DE_SUN_INDEX], max_rec, 150001);
-    double f_E = measure_planet_freq(fp, ss, ipt[DE_EMB_INDEX],     ipt[DE_SUN_INDEX], max_rec, 100001);
-    double f_J = measure_planet_freq(fp, ss, ipt[DE_JUPITER_INDEX], ipt[DE_SUN_INDEX], max_rec, 15001);
+    double f_V = gm_measure_mean_motion(&eph, TE_BODY_VENUS,   1, GM_MU_SUN, 150001);
+    double f_E = gm_measure_mean_motion(&eph, TE_BODY_EMB,     1, GM_MU_SUN, 100001);
+    double f_J = gm_measure_mean_motion(&eph, TE_BODY_JUPITER, 1, GM_MU_SUN,  15001);
 
     /* 3. Sample N_FIT_SAMPLES alias-free jittered libration states */
     printf("Step 2: Sampling %d alias-free jittered libration states...\n", N_FIT_SAMPLES);
@@ -729,7 +521,6 @@ int main(int argc, char **argv) {
     for (int a = 0; a < 5; ++a) arg_vals[a] = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
     for (int e = 0; e < 3; ++e) targets[e]  = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
     uint64_t rng = 0x517CC1B727220A95ULL;
-    cached = -1;
     for (int i = 0; i < N_FIT_SAMPLES; ++i) {
         rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
         double u = (double)((rng >> 11) & 0x1FFFFFFFFFFFFFULL) * (1.0 / 9007199254740992.0);
@@ -740,11 +531,7 @@ int main(int argc, char **argv) {
         for (int a = 0; a < 5; ++a) arg_vals[a][i] = eval_poly(&arg_poly[a * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
         double psi_tr = eval_poly(&arg_poly[5 * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
 
-        int64_t r = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (r < 0) r = 0;
-        if (r > max_rec) r = max_rec;
-        if (r != cached) { seek64(fp, (2 + r) * REC_BYTES, SEEK_SET); fread(rec, sizeof(double), REC_DOUBLES, fp); cached = r; }
-        double lv[3]; eval_de441_comp(rec, lpt, 3, ss[2], jed - rec[0], lv, NULL);
+        double lv[3]; te_eval_libration(&eph, jed, lv, NULL);
         targets[0][i] = lv[0];
         targets[1][i] = lv[1];
         targets[2][i] = lv[2] - psi_tr;
@@ -928,20 +715,20 @@ int main(int argc, char **argv) {
                    + (size_t)tb.count*sizeof(LibrPoissonTerm) + 3u*(size_t)n_cols*sizeof(double);
     printf("\nWrote %s (%zu bytes, %.2f KB)\n", out_path, total_b, (double)total_b / 1024.0);
 
-    /* Direct 50,000-epoch verification vs DE441.eph */
+    /* Direct 50,000-epoch verification vs DE441.eph via te441 */
+    TeEph gen = {0};
+    if (te_open(out_path, TE_LOAD_MEMORY, &gen) != 0) {
+        fprintf(stderr, "ERROR: te_open failed on %s\n", out_path);
+        te_close(&eph); return 1;
+    }
     double s0=0, s1=0, s2=0, st2=0, max_e=0, worst_jed=t_start, sr2=0, max_r=0;
     double dec2[10] = {0}; int decn[10] = {0};
-    cached = -1;
     for (int i = 0; i < VERIFY_EPOCHS; ++i) {
         double jed = (i == 0) ? t_start : ((i == VERIFY_EPOCHS - 1) ? t_end :
                      t_start + (((double)i + 0.3719) / (double)VERIFY_EPOCHS) * span);
-        int64_t r = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (r < 0) r = 0;
-        if (r > max_rec) r = max_rec;
-        if (r != cached) { seek64(fp, (2 + r) * REC_BYTES, SEEK_SET); fread(rec, sizeof(double), REC_DOUBLES, fp); cached = r; }
         double rv[3], rr[3], fv[3], fr[3];
-        eval_de441_comp(rec, lpt, 3, ss[2], jed - rec[0], rv, rr);
-        eval_libr_poisson(&hdr, arg_poly, tb.list, coeffs, jed, fv, fr);
+        te_eval_libration(&eph, jed, rv, rr);
+        te_eval_libration(&gen, jed, fv, fr);
         double e0 = (fv[0]-rv[0])*RAD_TO_ARCSEC, e1 = (fv[1]-rv[1])*RAD_TO_ARCSEC, e2 = (fv[2]-rv[2])*RAD_TO_ARCSEC;
         double e = sqrt(e0*e0 + e1*e1 + e2*e2);
         double dr = sqrt((fr[0]-rr[0])*(fr[0]-rr[0]) + (fr[1]-rr[1])*(fr[1]-rr[1]) + (fr[2]-rr[2])*(fr[2]-rr[2])) * RAD_TO_ARCSEC;
@@ -951,7 +738,8 @@ int main(int argc, char **argv) {
         int b = (int)((jed - t_start) / span * 10.0); if (b >= 10) b = 9;
         dec2[b] += e*e; decn[b]++;
     }
-    printf("50,000-epoch verification vs DE441.eph:\n");
+    te_close(&gen);
+    printf("50,000-epoch verification vs DE441.eph (via te441):\n");
     printf("  Combined Euler Error : RMS = %.4f\" | Max = %.4f\" (at JED %.2f)\n",
            sqrt(st2/VERIFY_EPOCHS), max_e, worst_jed);
     printf("  Per-angle RMS        : phi=%.4f\"  theta=%.4f\"  psi=%.4f\"\n",
@@ -965,6 +753,6 @@ int main(int argc, char **argv) {
     free(t_yr); free(tau); free(coeffs);
     for (int a = 0; a < 5; ++a) free(arg_vals[a]);
     for (int e = 0; e < 3; ++e) free(targets[e]);
-    fclose(fp);
+    te_close(&eph);
     return 0;
 }

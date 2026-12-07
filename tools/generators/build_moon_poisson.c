@@ -62,7 +62,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gen_math.h"
 #include "gen_mkdir.h"
+#include "te441.h"
+#include "te441_format.h"
 
 #ifdef _OPENMP
   #include <omp.h>
@@ -71,16 +74,6 @@
 #ifndef M_PI
   #define M_PI 3.14159265358979323846264338327950288
 #endif
-
-#define REC_DOUBLES       1018
-#define REC_BYTES         (REC_DOUBLES * (int64_t)sizeof(double))
-#define DE_VENUS_INDEX    1
-#define DE_EMB_INDEX      2
-#define DE_MARS_INDEX     3
-#define DE_JUPITER_INDEX  4
-#define DE_SATURN_INDEX   5
-#define DE_MOON_INDEX     9
-#define DE_SUN_INDEX      10
 
 #define SEC_PER_DAY       86400.0
 #define JULIAN_YEAR       365.25
@@ -103,94 +96,15 @@
 #define PRUNE_THRESH_AS   0.020  /* Keep terms with >= 0.020" (~0.037 km) impact */
 #define MAX_TERMS         3000
 
-static const double ICRF_TO_J2000_ECLIP[3][3] = {
-    {  9.9999999999999423e-01, -7.0782797441991980e-08,  8.0561489389971497e-08 },
-    {  3.2896444238031943e-08,  9.1748212991456968e-01,  3.9777699944494449e-01 },
-    { -1.0206949565339592e-07, -3.9777699944493955e-01,  9.1748212991456679e-01 }
-};
-
-typedef struct {
-    char     magic[8];      /* "MOONPOIS" */
-    uint32_t version;       /* 1 */
-    uint32_t arg_poly_deg;  /* Polynomial degree of D, l, l', F, W1, q_E, p_E (6) */
-    uint32_t poly_deg;      /* Secular polynomial degree of d_lon, lat, r (6) */
-    uint32_t n_terms;       /* Number of trigonometric/Poisson terms */
-    uint32_t n_cols;        /* Design matrix columns per spherical coord */
-    uint32_t reserved;      /* 0 (explicit 8-byte alignment) */
-    double   t_start;
-    double   t_end;
-    double   t_mid;
-    double   t_half_yr;
-} MoonPoissonHeader;
-
-typedef struct {
-    int8_t   iD;
-    int8_t   il;
-    int8_t   ilp;
-    int8_t   iF;
-    int8_t   iW;
-    uint8_t  deg;
-    uint16_t reserved;
-    double   extra_freq_cy_yr;
-} MoonPoissonTerm;
-
-_Static_assert(sizeof(MoonPoissonHeader) == 64, "MoonPoissonHeader must be 64 bytes");
-_Static_assert(sizeof(MoonPoissonTerm) == 16, "MoonPoissonTerm must be 16 bytes");
-
-/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
-static int seek64(FILE *fp, int64_t offset, int origin) {
-#if defined(_WIN32)
-    return _fseeki64(fp, offset, origin);
-#else
-    return fseeko(fp, (off_t)offset, origin);
-#endif
-}
-
-/* Evaluate one body or series from an already-loaded 32-day JPL DE441 record. */
-static void eval_de441_body(const double *rec, const int32_t ipt[3], double granule,
-                            double dt, double pos[3], double vel[3]) {
-    int offset = ipt[0] - 1;
-    int ncoeff = ipt[1];
-    int nsub   = ipt[2];
-
-    double sub_len = granule / (double)nsub;
-    int    sub_idx = (int)floor(dt / sub_len);
-    if (sub_idx < 0) sub_idx = 0;
-    if (sub_idx >= nsub) sub_idx = nsub - 1;
-
-    double x = (2.0 * (dt - sub_idx * sub_len) / sub_len) - 1.0;
-    if (x < -1.0) x = -1.0;
-    if (x >  1.0) x =  1.0;
-
-    double vel_scale = 2.0 / (sub_len * SEC_PER_DAY);
-    double two_x     = 2.0 * x;
-    int    base      = offset + sub_idx * 3 * ncoeff;
-
-    for (int axis = 0; axis < 3; ++axis) {
-        const double *c = &rec[base + axis * ncoeff];
-        double t0 = 1.0, t1 = x;
-        double d0 = 0.0, d1 = 1.0;
-        double p  = c[0] * t0 + c[1] * t1;
-        double v  = c[1] * d1;
-        for (int k = 2; k < ncoeff; ++k) {
-            double tk = two_x * t1 - t0;
-            double dk = 2.0 * t1 + two_x * d1 - d0;
-            p += c[k] * tk;
-            v += c[k] * dk;
-            t0 = t1; t1 = tk;
-            d0 = d1; d1 = dk;
-        }
-        pos[axis] = p;
-        if (vel) vel[axis] = v * vel_scale;
-    }
-}
+typedef ArgPoisHdr   MoonPoissonHeader;
+typedef MoonLibrTerm MoonPoissonTerm;
 
 /* Rotate a 3D vector from ICRF equatorial to J2000.0 mean ecliptic coordinates. */
 static void icrf_to_eclip(const double in[3], double out[3]) {
     for (int i = 0; i < 3; ++i) {
-        out[i] = ICRF_TO_J2000_ECLIP[i][0] * in[0]
-               + ICRF_TO_J2000_ECLIP[i][1] * in[1]
-               + ICRF_TO_J2000_ECLIP[i][2] * in[2];
+        out[i] = GM_ICRF_TO_J2000_ECLIP[i][0] * in[0]
+               + GM_ICRF_TO_J2000_ECLIP[i][1] * in[1]
+               + GM_ICRF_TO_J2000_ECLIP[i][2] * in[2];
     }
 }
 
@@ -219,47 +133,6 @@ static void j2000_eclip_to_date(const double v_j2000[3], double q, double p, dou
     v_date[0] = v_j2000[0]*f_vec[0] + v_j2000[1]*f_vec[1] + v_j2000[2]*f_vec[2];
     v_date[1] = v_j2000[0]*g_vec[0] + v_j2000[1]*g_vec[1] + v_j2000[2]*g_vec[2];
     v_date[2] = v_j2000[0]*w_vec[0] + v_j2000[1]*w_vec[1] + v_j2000[2]*w_vec[2];
-}
-
-/* In-place dense lower-triangular Cholesky factorization (A = L * L^T) of the normal matrix. */
-static int cholesky_factor(int n, double *A) {
-    for (int j = 0; j < n; ++j) {
-        double sum = A[(size_t)j * (size_t)n + (size_t)j];
-        for (int k = 0; k < j; ++k) {
-            double v = A[(size_t)j * (size_t)n + (size_t)k];
-            sum -= v * v;
-        }
-        if (sum <= 0.0) return -1;
-        double diag = sqrt(sum);
-        A[(size_t)j * (size_t)n + (size_t)j] = diag;
-        double inv_diag = 1.0 / diag;
-        int i;
-        #pragma omp parallel for schedule(static) if (n - j > 128)
-        for (i = j + 1; i < n; ++i) {
-            double s = A[(size_t)i * (size_t)n + (size_t)j];
-            const double *row_i = &A[(size_t)i * (size_t)n];
-            const double *row_j = &A[(size_t)j * (size_t)n];
-            for (int k = 0; k < j; ++k) {
-                s -= row_i[k] * row_j[k];
-            }
-            A[(size_t)i * (size_t)n + (size_t)j] = s * inv_diag;
-        }
-    }
-    return 0;
-}
-
-/* Solve L * L^T * x = b via forward and backward triangular substitution. */
-static void cholesky_solve(int n, const double *L, const double *b, double *x) {
-    for (int i = 0; i < n; ++i) {
-        double s = b[i];
-        for (int k = 0; k < i; ++k) s -= L[(size_t)i * (size_t)n + (size_t)k] * x[k];
-        x[i] = s / L[(size_t)i * (size_t)n + (size_t)i];
-    }
-    for (int i = n - 1; i >= 0; --i) {
-        double s = x[i];
-        for (int k = i + 1; k < n; ++k) s -= L[(size_t)k * (size_t)n + (size_t)i] * x[k];
-        x[i] = s / L[(size_t)i * (size_t)n + (size_t)i];
-    }
 }
 
 /* Fit degree-deg polynomial in orthogonal Chebyshev basis T_0..T_deg(tau)
@@ -291,8 +164,8 @@ static void fit_poly_1d(int n, const double *tau, const double *y, int deg, doub
             for (int b = 0; b <= a; ++b) ATA[a * m + b] += T[a] * T[b];
         }
     }
-    cholesky_factor(m, ATA);
-    cholesky_solve(m, ATA, ATb, c_cheb);
+    gm_cholesky_factor(m, ATA);
+    gm_cholesky_solve(m, ATA, ATb, c_cheb);
 
     /* Convert Chebyshev basis T_p(u) -> monomial basis u^k */
     double T_prev[20] = {0}, T_curr[20] = {0}, T_next[20] = {0};
@@ -335,44 +208,6 @@ static double wrap_rad_pi(double a) {
     double r = fmod(a + M_PI, TWO_PI);
     if (r < 0.0) r += TWO_PI;
     return r - M_PI;
-}
-
-/* Measure empirical mean orbital frequency (cycles/yr) by unwrapping ecliptic longitude over 30,000 yr. */
-static double measure_planet_freq(FILE *fp, const double ss[3],
-                                  const int32_t ipt_body[3], const int32_t ipt_sun[3],
-                                  int64_t max_rec, int ns) {
-    double t_start = ss[0], t_end = ss[1], t_mid = 0.5 * (t_start + t_end);
-    int64_t cached = -1;
-    double rec[REC_DOUBLES];
-    double prev = 0.0, off = 0.0;
-    double st = 0.0, st2 = 0.0, sy = 0.0, sty = 0.0;
-    for (int i = 0; i < ns; ++i) {
-        double jed = t_start + ((double)i / (double)(ns - 1)) * (t_end - t_start);
-        double ty  = (jed - t_mid) / JULIAN_YEAR;
-        int64_t rec_idx = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (rec_idx < 0) rec_idx = 0;
-        if (rec_idx > max_rec) rec_idx = max_rec;
-        if (rec_idx != cached) {
-            seek64(fp, (2 + rec_idx) * REC_BYTES, SEEK_SET);
-            fread(rec, sizeof(double), REC_DOUBLES, fp);
-            cached = rec_idx;
-        }
-        double pb[3], ps[3], rh[3], re[3];
-        eval_de441_body(rec, ipt_body, ss[2], jed - rec[0], pb, NULL);
-        eval_de441_body(rec, ipt_sun,  ss[2], jed - rec[0], ps, NULL);
-        for (int a = 0; a < 3; ++a) rh[a] = pb[a] - ps[a];
-        icrf_to_eclip(rh, re);
-        double lon = atan2(re[1], re[0]);
-        if (i > 0) {
-            double dl = lon - prev;
-            if (dl > M_PI) off -= TWO_PI;
-            else if (dl < -M_PI) off += TWO_PI;
-        }
-        prev = lon;
-        double cy = (lon + off) / TWO_PI;
-        st += ty; st2 += ty * ty; sy += cy; sty += ty * cy;
-    }
-    return (ns * sty - st * sy) / (ns * st2 - st * st);
 }
 
 typedef struct {
@@ -791,12 +626,12 @@ static int fit_moon_cholesky(int n_samples, int sample_stride,
         ATA[(size_t)r * (size_t)n_cols + (size_t)r] += RIDGE_ALPHA;
     }
 
-    int rc = cholesky_factor(n_cols, ATA);
+    int rc = gm_cholesky_factor(n_cols, ATA);
     if (rc == 0) {
         for (int e = 0; e < 3; ++e) {
-            cholesky_solve(n_cols, ATA,
-                           &ATb[(size_t)e * (size_t)n_cols],
-                           &coeffs_flat[(size_t)e * (size_t)n_cols]);
+            gm_cholesky_solve(n_cols, ATA,
+                              &ATb[(size_t)e * (size_t)n_cols],
+                              &coeffs_flat[(size_t)e * (size_t)n_cols]);
         }
     }
     free(ATA);
@@ -921,190 +756,39 @@ static int hunt_slow_peaks(int n_samples, int stride, const double *t_yr,
     return tb->count - before;
 }
 
-/* Independent in-builder evaluator reconstructing states and exact analytical rates for verification. */
-static void eval_moon_poisson_state(const MoonPoissonHeader *h,
-                                    const double *arg_poly, /* [7 * (arg_poly_deg + 1)] */
-                                    const MoonPoissonTerm *terms,
-                                    const double *coeffs,
-                                    double jed, double pos_km[3], double vel_kms[3]) {
-    double t_yr     = (jed - h->t_mid) / JULIAN_YEAR;
-    double inv_half = 1.0 / h->t_half_yr;
-    double tau      = t_yr * inv_half;
-    double inv_sec  = 1.0 / SEC_PER_JYR;
-
-    int ap_stride = (int)h->arg_poly_deg + 1;
-    double args[N_ARG_POLYS], dargs[N_ARG_POLYS]; /* 0:D, 1:l, 2:l', 3:F, 4:W1, 5:q_E, 6:p_E */
-    for (int a = 0; a < N_ARG_POLYS; ++a) {
-        args[a] = eval_poly(&arg_poly[(size_t)a * (size_t)ap_stride], (int)h->arg_poly_deg,
-                            tau, inv_half, vel_kms ? &dargs[a] : NULL);
-    }
-
-    uint32_t n_cols = h->n_cols;
-    double sph[3]  = { 0.0, 0.0, 0.0 }; /* d_lon_rad, lat_rad, r_km in ecliptic of date */
-    double dsph[3] = { 0.0, 0.0, 0.0 };
-
-    double t_pow = 1.0, t_prev = 0.0;
-    for (uint32_t p = 0; p <= h->poly_deg; ++p) {
-        double dp_dt = (p > 0) ? ((double)p * t_prev * inv_half) : 0.0;
-        for (int e = 0; e < 3; ++e) {
-            double cv = coeffs[(size_t)e * n_cols + p];
-            sph[e] += cv * t_pow;
-            if (vel_kms && p > 0) dsph[e] += cv * dp_dt;
-        }
-        t_prev = t_pow;
-        t_pow *= tau;
-    }
-
-    uint32_t col = h->poly_deg + 1;
-    for (uint32_t i = 0; i < h->n_terms; ++i) {
-        const MoonPoissonTerm *trm = &terms[i];
-        double ang = (double)trm->iD  * args[0]
-                   + (double)trm->il  * args[1]
-                   + (double)trm->ilp * args[2]
-                   + (double)trm->iF  * args[3]
-                   + (double)trm->iW  * args[4]
-                   + TWO_PI * trm->extra_freq_cy_yr * t_yr;
-        double c = cos(ang), s = sin(ang);
-        double dang = 0.0;
-        if (vel_kms) {
-            dang = (double)trm->iD  * dargs[0]
-                 + (double)trm->il  * dargs[1]
-                 + (double)trm->ilp * dargs[2]
-                 + (double)trm->iF  * dargs[3]
-                 + (double)trm->iW  * dargs[4]
-                 + TWO_PI * trm->extra_freq_cy_yr;
-        }
-        double mp = 1.0, m_prev = 0.0;
-        for (uint32_t m = 0; m <= trm->deg; ++m) {
-            double tc = mp * c, ts = mp * s;
-            if (vel_kms) {
-                double dm_dt = (m > 0) ? ((double)m * m_prev * inv_half) : 0.0;
-                double dtc = dm_dt * c - dang * ts;
-                double dts = dm_dt * s + dang * tc;
-                for (int e = 0; e < 3; ++e) {
-                    const double *row = &coeffs[(size_t)e * n_cols + col];
-                    sph[e]  += row[0] * tc  + row[1] * ts;
-                    dsph[e] += row[0] * dtc + row[1] * dts;
-                }
-            } else {
-                for (int e = 0; e < 3; ++e) {
-                    const double *row = &coeffs[(size_t)e * n_cols + col];
-                    sph[e] += row[0] * tc + row[1] * ts;
-                }
-            }
-            col += 2;
-            m_prev = mp;
-            mp *= tau;
-        }
-    }
-
-    /* Spherical ecliptic of date -> Cartesian ecliptic of date */
-    double lon = args[4] + sph[0];
-    double lat = sph[1];
-    double r   = sph[2];
-    double cB = cos(lat), sB = sin(lat), cL = cos(lon), sL = sin(lon);
-
-    double xd = r * cB * cL;
-    double yd = r * cB * sL;
-    double zd = r * sB;
-
-    /* Rotate ecliptic of date -> J2000.0 mean ecliptic via (q_E, p_E) triad */
-    double qE = args[5], pE = args[6];
-    double f_vec[3], g_vec[3], w_vec[3];
-    eclip_date_triad(qE, pE, f_vec, g_vec, w_vec);
-
-    double rx = xd * f_vec[0] + yd * g_vec[0] + zd * w_vec[0];
-    double ry = xd * f_vec[1] + yd * g_vec[1] + zd * w_vec[1];
-    double rz = xd * f_vec[2] + yd * g_vec[2] + zd * w_vec[2];
-
-    /* J2000.0 mean ecliptic -> native Geocentric ICRF equatorial */
-    pos_km[0] = rx * ICRF_TO_J2000_ECLIP[0][0] + ry * ICRF_TO_J2000_ECLIP[1][0] + rz * ICRF_TO_J2000_ECLIP[2][0];
-    pos_km[1] = rx * ICRF_TO_J2000_ECLIP[0][1] + ry * ICRF_TO_J2000_ECLIP[1][1] + rz * ICRF_TO_J2000_ECLIP[2][1];
-    pos_km[2] = rx * ICRF_TO_J2000_ECLIP[0][2] + ry * ICRF_TO_J2000_ECLIP[1][2] + rz * ICRF_TO_J2000_ECLIP[2][2];
-
-    if (vel_kms) {
-        double dlon = dargs[4] + dsph[0];
-        double dlat = dsph[1];
-        double dr   = dsph[2];
-        double vxd = dr * cB * cL - r * sB * cL * dlat - r * cB * sL * dlon;
-        double vyd = dr * cB * sL - r * sB * sL * dlat + r * cB * cL * dlon;
-        double vzd = dr * sB      + r * cB * dlat;
-
-        double dqE = dargs[5], dpE = dargs[6];
-        double inv_s2 = 1.0 / (1.0 + qE * qE + pE * pE);
-        double ds2    = 2.0 * (qE * dqE + pE * dpE);
-        double df_vec[3] = {
-            (2.0 * (qE * dqE - pE * dpE) - f_vec[0] * ds2) * inv_s2,
-            (2.0 * (dqE * pE + qE * dpE) - f_vec[1] * ds2) * inv_s2,
-            (-2.0 * dpE                  - f_vec[2] * ds2) * inv_s2
-        };
-        double dg_vec[3] = {
-            (2.0 * (dqE * pE + qE * dpE) - g_vec[0] * ds2) * inv_s2,
-            (2.0 * (pE * dpE - qE * dqE) - g_vec[1] * ds2) * inv_s2,
-            ( 2.0 * dqE                  - g_vec[2] * ds2) * inv_s2
-        };
-        double dw_vec[3] = {
-            ( 2.0 * dpE                  - w_vec[0] * ds2) * inv_s2,
-            (-2.0 * dqE                  - w_vec[1] * ds2) * inv_s2,
-            (-ds2                        - w_vec[2] * ds2) * inv_s2
-        };
-
-        double vx = vxd*f_vec[0] + xd*df_vec[0] + vyd*g_vec[0] + yd*dg_vec[0] + vzd*w_vec[0] + zd*dw_vec[0];
-        double vy = vxd*f_vec[1] + xd*df_vec[1] + vyd*g_vec[1] + yd*dg_vec[1] + vzd*w_vec[1] + zd*dw_vec[1];
-        double vz = vxd*f_vec[2] + xd*df_vec[2] + vyd*g_vec[2] + yd*dg_vec[2] + vzd*w_vec[2] + zd*dw_vec[2];
-
-        vel_kms[0] = (vx * ICRF_TO_J2000_ECLIP[0][0] + vy * ICRF_TO_J2000_ECLIP[1][0] + vz * ICRF_TO_J2000_ECLIP[2][0]) * inv_sec;
-        vel_kms[1] = (vx * ICRF_TO_J2000_ECLIP[0][1] + vy * ICRF_TO_J2000_ECLIP[1][1] + vz * ICRF_TO_J2000_ECLIP[2][1]) * inv_sec;
-        vel_kms[2] = (vx * ICRF_TO_J2000_ECLIP[0][2] + vy * ICRF_TO_J2000_ECLIP[1][2] + vz * ICRF_TO_J2000_ECLIP[2][2]) * inv_sec;
-    }
-}
-
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *eph_path = (argc > 1) ? argv[1] : "DE441.eph";
     const char *out_path = (argc > 2) ? argv[2] : "data/Poisson/moon_poisson.bin";
 
-    FILE *fp = fopen(eph_path, "rb");
-    if (!fp) { perror("Failed to open DE441 ephemeris"); return 1; }
-
-    double ss[3];
-    int32_t ipt[12][3];
-    if (seek64(fp, 2652, SEEK_SET) != 0 ||
-        fread(ss, sizeof(double), 3, fp) != 3 ||
-        seek64(fp, 20, SEEK_CUR) != 0 ||
-        fread(ipt, sizeof(int32_t), 36, fp) != 36) {
-        fprintf(stderr, "Failed to read DE441 header\n");
-        fclose(fp);
+    TeEph eph = {0};
+    if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
+        fprintf(stderr, "Failed to open %s via te441\n", eph_path);
         return 1;
     }
 
-    double t_start   = ss[0];
-    double t_end     = ss[1];
+    double t_start   = eph.info.t_start;
+    double t_end     = eph.info.t_end;
     double t_mid     = 0.5 * (t_start + t_end);
     double t_half_yr = 0.5 * (t_end - t_start) / JULIAN_YEAR;
-    int64_t n_recs   = (int64_t)llround((t_end - t_start) / ss[2]);
+    const double granule = 32.0;
+    int64_t n_recs   = (int64_t)llround((t_end - t_start) / granule);
     int64_t max_rec  = n_recs - 1;
     int ap_stride    = ARG_POLY_DEG + 1;
 
-    /* =====================================================================
-     * STEP 1A: Extract EMB's smooth secular orbital plane (q_E(tau), p_E(tau))
-     *          relative to J2000.0 ecliptic (1 sample per 10 records ~ 34k pts)
-     * ===================================================================== */
+    /* STEP 1A: Extract EMB's smooth secular orbital plane (q_E(tau), p_E(tau)) */
     printf("Step 1A: Extracting Earth mean ecliptic of date (q_E, p_E) across 30,000 yr...\n");
     int n_ec = (int)((n_recs + 9) / 10);
     double *ec_tau = (double *)malloc((size_t)n_ec * sizeof(double));
     double *ec_q   = (double *)malloc((size_t)n_ec * sizeof(double));
     double *ec_p   = (double *)malloc((size_t)n_ec * sizeof(double));
-    double rec[REC_DOUBLES];
     for (int i = 0; i < n_ec; ++i) {
         int64_t r = (int64_t)i * 10;
         if (r > max_rec) r = max_rec;
-        seek64(fp, (2 + r) * REC_BYTES, SEEK_SET);
-        fread(rec, sizeof(double), REC_DOUBLES, fp);
-        double pe[3], ve[3], ps[3], vs[3], rh[3], vh[3], re[3], vhe[3];
-        eval_de441_body(rec, ipt[DE_EMB_INDEX], ss[2], 14.0, pe, ve);
-        eval_de441_body(rec, ipt[DE_SUN_INDEX], ss[2], 14.0, ps, vs);
-        for (int a = 0; a < 3; ++a) { rh[a] = pe[a] - ps[a]; vh[a] = ve[a] - vs[a]; }
+        double jed = t_start + (double)r * granule + 14.0;
+        if (jed > t_end) jed = t_end;
+        double rh[3], vh[3], re[3], vhe[3];
+        te_eval_relative(&eph, TE_BODY_EMB, TE_BODY_SUN, jed, rh, vh);
         icrf_to_eclip(rh, re);
         icrf_to_eclip(vh, vhe);
         double hv[3] = {
@@ -1114,7 +798,7 @@ int main(int argc, char **argv) {
         };
         double hm = sqrt(hv[0]*hv[0] + hv[1]*hv[1] + hv[2]*hv[2]);
         double hh[3] = { hv[0]/hm, hv[1]/hm, hv[2]/hm };
-        ec_tau[i] = (((rec[0] + 14.0) - t_mid) / JULIAN_YEAR) / t_half_yr;
+        ec_tau[i] = ((jed - t_mid) / JULIAN_YEAR) / t_half_yr;
         ec_q[i]   = -hh[1] / (1.0 + hh[2]);
         ec_p[i]   =  hh[0] / (1.0 + hh[2]);
     }
@@ -1123,10 +807,7 @@ int main(int argc, char **argv) {
     fit_poly_1d(n_ec, ec_tau, ec_p, ARG_POLY_DEG, p_pE);
     free(ec_tau); free(ec_q); free(ec_p);
 
-    /* =====================================================================
-     * STEP 1B: Stream DE441.eph sequentially in the ecliptic-of-date frame
-     *          to extract exact unwrapped W1, varpi_M, Omega_M, L_E, varpi_E
-     * ===================================================================== */
+    /* STEP 1B: Stream DE441 sequentially in the ecliptic-of-date frame */
     printf("Step 1B: Extracting exact 30,000-yr Delaunay arguments in ecliptic of date...\n");
     int n_arg_pts = (int)n_recs;
     double *at_tau  = (double *)malloc((size_t)n_arg_pts * sizeof(double));
@@ -1136,7 +817,6 @@ int main(int argc, char **argv) {
     double *u_LE    = (double *)malloc((size_t)n_arg_pts * sizeof(double));
     double *u_vpE   = (double *)malloc((size_t)n_arg_pts * sizeof(double));
 
-    seek64(fp, 2 * REC_BYTES, SEEK_SET);
     double prev_lonM = 0.0, off_lonM = 0.0;
     double prev_vpM  = 0.0, off_vpM  = 0.0;
     double prev_omM  = 0.0, off_omM  = 0.0;
@@ -1145,17 +825,19 @@ int main(int argc, char **argv) {
     int first_lon = 1;
 
     for (int64_t r = 0; r < n_recs; ++r) {
-        if (fread(rec, sizeof(double), REC_DOUBLES, fp) != REC_DOUBLES) return 1;
-        double jed_mid = rec[0] + 14.0;
+        double rec_t0 = t_start + (double)r * granule;
+        double jed_mid = rec_t0 + 14.0;
+        if (jed_mid > t_end) jed_mid = t_end;
         double tau_mid = ((jed_mid - t_mid) / JULIAN_YEAR) / t_half_yr;
         double qE = eval_poly(p_qE, ARG_POLY_DEG, tau_mid, 1.0 / t_half_yr, NULL);
         double pE = eval_poly(p_pE, ARG_POLY_DEG, tau_mid, 1.0 / t_half_yr, NULL);
 
         double sum_ex = 0.0, sum_ey = 0.0, sum_hx = 0.0, sum_hy = 0.0, mid_lonM = 0.0;
         for (int s = 0; s < 8; ++s) {
-            double dt = ((double)s + 0.5) * 4.0;
+            double jed_s = rec_t0 + ((double)s + 0.5) * 4.0;
+            if (jed_s > t_end) jed_s = t_end;
             double pm[3], vm[3], rm_j[3], vm_j[3], rm[3], vme[3];
-            eval_de441_body(rec, ipt[DE_MOON_INDEX], ss[2], dt, pm, vm);
+            te_eval_body(&eph, TE_BODY_MOON_GEO, jed_s, pm, vm);
             icrf_to_eclip(pm, rm_j); icrf_to_eclip(vm, vm_j);
             j2000_eclip_to_date(rm_j, qE, pE, rm);
             j2000_eclip_to_date(vm_j, qE, pE, vme);
@@ -1203,10 +885,8 @@ int main(int argc, char **argv) {
         u_varpi[r] = vpM + off_vpM;
         u_Omega[r] = omM + off_omM;
 
-        double pe[3], ve[3], ps[3], vs[3], rh[3], vh[3], re_j[3], vh_j[3], re[3], vhe[3];
-        eval_de441_body(rec, ipt[DE_EMB_INDEX], ss[2], 14.0, pe, ve);
-        eval_de441_body(rec, ipt[DE_SUN_INDEX], ss[2], 14.0, ps, vs);
-        for (int a = 0; a < 3; ++a) { rh[a] = pe[a] - ps[a]; vh[a] = ve[a] - vs[a]; }
+        double rh[3], vh[3], re_j[3], vh_j[3], re[3], vhe[3];
+        te_eval_relative(&eph, TE_BODY_EMB, TE_BODY_SUN, jed_mid, rh, vh);
         icrf_to_eclip(rh, re_j); icrf_to_eclip(vh, vh_j);
         j2000_eclip_to_date(re_j, qE, pE, re);
         j2000_eclip_to_date(vh_j, qE, pE, vhe);
@@ -1266,15 +946,13 @@ int main(int argc, char **argv) {
            JULIAN_YEAR / d_rates[0], JULIAN_YEAR / d_rates[1], JULIAN_YEAR / d_rates[2],
            JULIAN_YEAR / d_rates[3], JULIAN_YEAR / d_rates[4]);
 
-    double f_V = measure_planet_freq(fp, ss, ipt[DE_VENUS_INDEX],   ipt[DE_SUN_INDEX], max_rec, 150001);
-    double f_E = measure_planet_freq(fp, ss, ipt[DE_EMB_INDEX],     ipt[DE_SUN_INDEX], max_rec, 100001);
-    double f_M = measure_planet_freq(fp, ss, ipt[DE_MARS_INDEX],    ipt[DE_SUN_INDEX], max_rec, 60001);
-    double f_J = measure_planet_freq(fp, ss, ipt[DE_JUPITER_INDEX], ipt[DE_SUN_INDEX], max_rec, 15001);
-    double f_S = measure_planet_freq(fp, ss, ipt[DE_SATURN_INDEX],  ipt[DE_SUN_INDEX], max_rec, 15001);
+    double f_V = gm_measure_mean_motion(&eph, TE_BODY_VENUS,   1, GM_MU_SUN, 150001);
+    double f_E = gm_measure_mean_motion(&eph, TE_BODY_EMB,     1, GM_MU_SUN, 100001);
+    double f_M = gm_measure_mean_motion(&eph, TE_BODY_MARS,    1, GM_MU_SUN,  60001);
+    double f_J = gm_measure_mean_motion(&eph, TE_BODY_JUPITER, 1, GM_MU_SUN,  15001);
+    double f_S = gm_measure_mean_motion(&eph, TE_BODY_SATURN,  1, GM_MU_SUN,  15001);
 
-    /* =====================================================================
-     * STEP 2: Sample M = 220,000 alias-free jittered Moon states in ecliptic of date
-     * ===================================================================== */
+    /* STEP 2: Sample M = 220,000 alias-free jittered Moon states */
     printf("\nStep 2: Sampling %d alias-free jittered Moon states in ecliptic of date...\n", N_FIT_SAMPLES);
     double *t_yr = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
     double *tau  = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
@@ -1283,7 +961,6 @@ int main(int argc, char **argv) {
     double *targets[3];
     for (int e = 0; e < 3; ++e) targets[e] = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
 
-    int64_t cached = -1;
     double span = t_end - t_start;
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
 
@@ -1304,16 +981,8 @@ int main(int argc, char **argv) {
         double qE = eval_poly(&arg_poly[5 * ap_stride], ARG_POLY_DEG, tau[i], 1.0 / t_half_yr, NULL);
         double pE = eval_poly(&arg_poly[6 * ap_stride], ARG_POLY_DEG, tau[i], 1.0 / t_half_yr, NULL);
 
-        int64_t rec_idx = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (rec_idx < 0) rec_idx = 0;
-        if (rec_idx > max_rec) rec_idx = max_rec;
-        if (rec_idx != cached) {
-            seek64(fp, (2 + rec_idx) * REC_BYTES, SEEK_SET);
-            fread(rec, sizeof(double), REC_DOUBLES, fp);
-            cached = rec_idx;
-        }
         double pm[3], rm_j[3], rm[3];
-        eval_de441_body(rec, ipt[DE_MOON_INDEX], ss[2], jed - rec[0], pm, NULL);
+        te_eval_body(&eph, TE_BODY_MOON_GEO, jed, pm, NULL);
         icrf_to_eclip(pm, rm_j);
         j2000_eclip_to_date(rm_j, qE, pE, rm);
 
@@ -1326,9 +995,7 @@ int main(int argc, char **argv) {
         targets[2][i] = r_mag;
     }
 
-    /* =====================================================================
-     * STEP 3: Collinearity-free Delaunay + J2 + Planetary Fit -> Prune -> Pass 2
-     * ===================================================================== */
+    /* STEP 3: Collinearity-free Delaunay + J2 + Planetary Fit -> Prune -> Pass 2 */
     TermBasis tb;
     for (int a = 0; a < 5; ++a) tb.arg_rate[a] = d_rates[a];
     build_moon_basis(&tb, f_V, f_E, f_M, f_J, f_S);
@@ -1341,7 +1008,7 @@ int main(int argc, char **argv) {
            tb.count, est_cols, N_FIT_SAMPLES / 5);
     if (fit_moon_cholesky(N_FIT_SAMPLES, 5, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG,
                           &n_cols, &coeffs_flat) != 0) {
-        fprintf(stderr, "Pass 1 Cholesky failed\n"); fclose(fp); return 1;
+        fprintf(stderr, "Pass 1 Cholesky failed\n"); te_close(&eph); return 1;
     }
 
     TermBasis pruned = tb;
@@ -1366,7 +1033,6 @@ int main(int argc, char **argv) {
             }
         }
     }
-    /* Hunt residual slow-band secular/planetary beats (alias-free on jittered samples!) */
     {
         int n_use = (N_FIT_SAMPLES + 5 - 1) / 5;
         double *res_as[3];
@@ -1394,14 +1060,12 @@ int main(int argc, char **argv) {
            PRUNE_THRESH_AS, tb.count, N_FIT_SAMPLES);
     if (fit_moon_cholesky(N_FIT_SAMPLES, 1, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG,
                           &n_cols, &coeffs_flat) != 0) {
-        fprintf(stderr, "Pass 2 Cholesky failed\n"); fclose(fp); return 1;
+        fprintf(stderr, "Pass 2 Cholesky failed\n"); te_close(&eph); return 1;
     }
     printf("Pass 2 solved: %d terms -> %d cols (POLY_DEG=%d, Ridge=%.1e)\n",
            tb.count, n_cols, SEC_POLY_DEG, RIDGE_ALPHA);
 
-    /* =====================================================================
-     * STEP 4: Write standalone moon_poisson.bin
-     * ===================================================================== */
+    /* STEP 4: Write standalone moon_poisson.bin */
     MoonPoissonHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, "MOONPOIS", 8);
@@ -1418,12 +1082,13 @@ int main(int argc, char **argv) {
 
     te_ensure_parent_dirs(out_path);
     FILE *out = fopen(out_path, "wb");
-    if (!out) { perror("Failed to open output file"); fclose(fp); return 1; }
-    fwrite(&hdr, sizeof(hdr), 1, out);
-    fwrite(arg_poly, sizeof(double), (size_t)N_ARG_POLYS * (size_t)ap_stride, out);
-    fwrite(tb.list, sizeof(MoonPoissonTerm), (size_t)tb.count, out);
-    fwrite(coeffs_flat, sizeof(double), 3u * (size_t)n_cols, out);
-    fclose(out);
+    if (!out) { perror("Failed to open output file"); te_close(&eph); return 1; }
+    int wok = (fwrite(&hdr, sizeof(hdr), 1, out) == 1 &&
+               fwrite(arg_poly, sizeof(double), (size_t)N_ARG_POLYS * (size_t)ap_stride, out) == (size_t)N_ARG_POLYS * (size_t)ap_stride &&
+               fwrite(tb.list, sizeof(MoonPoissonTerm), (size_t)tb.count, out) == (size_t)tb.count &&
+               fwrite(coeffs_flat, sizeof(double), 3u * (size_t)n_cols, out) == 3u * (size_t)n_cols);
+    if (fclose(out) != 0) wok = 0;
+    if (!wok) { fprintf(stderr, "ERROR: write failed\n"); te_close(&eph); return 1; }
 
     size_t total_bytes = sizeof(hdr)
                        + (size_t)N_ARG_POLYS * (size_t)ap_stride * sizeof(double)
@@ -1431,66 +1096,20 @@ int main(int argc, char **argv) {
                        + 3u * (size_t)n_cols * sizeof(double);
     printf("\nWrote %s (%zu bytes, %.2f KB)\n", out_path, total_bytes, (double)total_bytes / 1024.0);
 
-    /* =====================================================================
-     * STEP 5: Direct 50,000-epoch off-grid verification vs. DE441.eph
-     * ===================================================================== */
-    double sum_p2 = 0.0, max_p = 0.0, sum_a2 = 0.0, max_a = 0.0;
-    double sum_v2 = 0.0, max_v = 0.0, worst_jed = t_start;
-    double dec_a2[10] = {0}; int dec_n[10] = {0};
-    cached = -1;
-
-    for (int i = 0; i < VERIFY_EPOCHS; ++i) {
-        double jed;
-        if (i == 0)                      jed = t_start;
-        else if (i == VERIFY_EPOCHS - 1) jed = t_end;
-        else                             jed = t_start + (((double)i + 0.3719) / (double)VERIFY_EPOCHS) * span;
-
-        int64_t rec_idx = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (rec_idx < 0) rec_idx = 0;
-        if (rec_idx > max_rec) rec_idx = max_rec;
-        if (rec_idx != cached) {
-            seek64(fp, (2 + rec_idx) * REC_BYTES, SEEK_SET);
-            fread(rec, sizeof(double), REC_DOUBLES, fp);
-            cached = rec_idx;
-        }
-        double rp[3], rv[3], fp_v[3], fv[3];
-        eval_de441_body(rec, ipt[DE_MOON_INDEX], ss[2], jed - rec[0], rp, rv);
-        eval_moon_poisson_state(&hdr, arg_poly, tb.list, coeffs_flat, jed, fp_v, fv);
-
-        double dp2 = 0.0, dv2 = 0.0;
-        for (int a = 0; a < 3; ++a) {
-            double dp = fp_v[a] - rp[a];
-            double dv = fv[a] - rv[a];
-            dp2 += dp * dp;
-            dv2 += dv * dv;
-        }
-        double dp = sqrt(dp2), dv = sqrt(dv2);
-        sum_p2 += dp2; if (dp > max_p) { max_p = dp; worst_jed = jed; }
-        sum_v2 += dv2; if (dv > max_v) max_v = dv;
-
-        double cx  = rp[1]*fp_v[2] - rp[2]*fp_v[1];
-        double cy  = rp[2]*fp_v[0] - rp[0]*fp_v[2];
-        double cz  = rp[0]*fp_v[1] - rp[1]*fp_v[0];
-        double dot = rp[0]*fp_v[0] + rp[1]*fp_v[1] + rp[2]*fp_v[2];
-        double ang = atan2(sqrt(cx*cx + cy*cy + cz*cz), dot) * RAD_TO_ARCSEC;
-        sum_a2 += ang * ang; if (ang > max_a) max_a = ang;
-
-        int b = (int)((jed - t_start) / span * 10.0);
-        if (b >= 10) b = 9;
-        dec_a2[b] += ang * ang; dec_n[b]++;
+    /* STEP 5: Direct 50,000-epoch off-grid verification vs. DE441.eph via te441 */
+    double rms_km = 0, max_km = 0, rms_as = 0, max_as = 0, rms_v = 0, max_v = 0, worst_jed = t_start;
+    if (gm_verify_body_vs_eph(&eph, out_path, TE_BODY_MOON_GEO, VERIFY_EPOCHS,
+                              &rms_km, &max_km, &rms_as, &max_as,
+                              &rms_v, &max_v, &worst_jed) != 0) {
+        fprintf(stderr, "ERROR: verification failed for %s\n", out_path);
+        te_close(&eph); return 1;
     }
-
-    fclose(fp);
-    printf("\nOff-grid verification (%d epochs vs %s):\n", VERIFY_EPOCHS, eph_path);
+    te_close(&eph);
+    printf("\nOff-grid verification (%d epochs vs %s via te441):\n", VERIFY_EPOCHS, eph_path);
     printf("  3D Position Error : RMS = %10.3f km    | Max = %10.3f km (at JED %.2f)\n",
-           sqrt(sum_p2 / VERIFY_EPOCHS), max_p, worst_jed);
-    printf("  Angular Error     : RMS = %10.3f\"     | Max = %10.3f\"\n",
-           sqrt(sum_a2 / VERIFY_EPOCHS), max_a);
-    printf("  3D Velocity Error : RMS =  %.3e km/s | Max =  %.3e km/s\n",
-           sqrt(sum_v2 / VERIFY_EPOCHS), max_v);
-    printf("  Angular RMS by time decile (0=-13000y .. 9=+17000y):\n   ");
-    for (int b = 0; b < 10; ++b) printf(" %d:%.2f\"", b, sqrt(dec_a2[b] / dec_n[b]));
-    printf("\n");
+           rms_km, max_km, worst_jed);
+    printf("  Angular Error     : RMS = %10.3f\"     | Max = %10.3f\"\n", rms_as, max_as);
+    printf("  3D Velocity Error : RMS =  %.3e km/s | Max =  %.3e km/s\n", rms_v, max_v);
 
     free(t_yr); free(tau); free(coeffs_flat);
     for (int a = 0; a < 5; ++a) free(arg_vals[a]);

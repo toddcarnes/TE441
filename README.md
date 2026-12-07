@@ -117,7 +117,9 @@ If you want to rebuild `data/TE441c.bin`, `data/TE441p.bin`, or any individual p
 
     # 2. Run any generator from the repository root (outputs to data/Chebyshev/ or data/Poisson/
     #    automatically; optional CLI args: [de441.eph] [out_path])
-    ./build/build_mars_cheb            # -> data/Chebyshev/mars.bin
+    ./build/build_te441_cheb mars      # -> data/Chebyshev/mars.bin (or `all`)
+    ./build/build_inner_poisson mars   # -> data/Poisson/mars_poisson.bin (or `all`)
+    ./build/build_outer_poisson pluto  # -> data/Poisson/pluto_poisson.bin (or `all`)
     ./build/build_moon_poisson         # -> data/Poisson/moon_poisson.bin
     ./build/build_libration_poisson    # -> data/Poisson/libration_poisson.bin (reads moon_poisson.bin)
 
@@ -198,9 +200,13 @@ Key gotchas to keep in mind:
     │   └── de441_constants.h      # Compiled 645-constant header (zero-file option)
     ├── src/
     │   ├── te441.c                # Universal reader implementation
+    │   ├── te441_format.h         # Internal wire format, catalog & packer interface
+    │   ├── te441_format.c         # Single-source catalog & bundle packer
     │   └── de441_constants.c      # Compiled 645-constant table
     ├── examples/demo.c            # CLI inspector and file-vs-file comparison tool
-    ├── tests/test_te441.c         # Portable CTest verification suite
+    ├── tests/
+    │   ├── test_te441.c           # Portable CTest verification suite
+    │   └── test_generators.c      # In-process CTest suite for cheb_builder & gen_math
     ├── tools/
     │   ├── pack_te441.c           # Packs TE441c.bin & TE441p.bin from per-body binaries
     │   └── generators/            # C17 fitting & compression generators (from DE441.eph)

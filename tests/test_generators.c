@@ -1,0 +1,225 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 Todd Carnes
+ */
+
+/*
+ * test_generators.c
+ * =================
+ * In-process CTest suite verifying the generator engines (`cheb_builder` and
+ * `gen_math`) on analytic functions and known-good mathematical problems
+ * without requiring the 2.79 GB DE441.eph fixture.
+ */
+
+#include "cheb_builder.h"
+#include "gen_math.h"
+#include "te441.h"
+#include "te441_format.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846264338327950288
+#endif
+
+#define SEC_PER_DAY 86400.0
+
+static int fail_count = 0;
+
+static void check(int cond, const char *msg) {
+  if (!cond) {
+    fprintf(stderr, "FAIL: %s\n", msg);
+    fail_count++;
+  }
+}
+
+/* Analytic 3D circular-ish orbit (exact position & velocity) */
+static int analytic_orbit_3d(void *ctx, double jed, double *val, double *rate) {
+  (void)ctx;
+  const double R = 1.5e8; /* ~1 AU in km */
+  const double w = 2.0 * M_PI / 365.25;
+  double t = jed - 2451545.0;
+  val[0] = R * cos(w * t);
+  val[1] = 0.9 * R * sin(w * t);
+  val[2] = 0.1 * R * sin(2.0 * w * t);
+  if (rate) {
+    rate[0] = -R * w * sin(w * t) / SEC_PER_DAY;
+    rate[1] = 0.9 * R * w * cos(w * t) / SEC_PER_DAY;
+    rate[2] = 0.2 * R * w * cos(2.0 * w * t) / SEC_PER_DAY;
+  }
+  return 0;
+}
+
+/* Analytic 2D nutation-like signal */
+static int analytic_nut_2d(void *ctx, double jed, double *val, double *rate) {
+  (void)ctx;
+  const double w1 = 2.0 * M_PI / 182.625;
+  const double w2 = 2.0 * M_PI / 13.66;
+  double t = jed - 2451545.0;
+  val[0] = 1e-4 * sin(w1 * t) + 1e-5 * cos(w2 * t);
+  val[1] = 5e-5 * cos(w1 * t) - 5e-6 * sin(w2 * t);
+  if (rate) {
+    rate[0] = (1e-4 * w1 * cos(w1 * t) - 1e-5 * w2 * sin(w2 * t)) / SEC_PER_DAY;
+    rate[1] = (-5e-5 * w1 * sin(w1 * t) - 5e-6 * w2 * cos(w2 * t)) / SEC_PER_DAY;
+  }
+  return 0;
+}
+
+static void test_cheb_builder_analytic(void) {
+  /* 1. Spec table lookup covers all 13 slots */
+  for (int i = 0; i < TE_N_SLOTS; ++i) {
+    const TeChebBodySpec *sp = te_cheb_spec_by_id((TeBodyId)i);
+    check(sp != NULL && sp->body_id == (TeBodyId)i, "cheb spec by id");
+    if (sp)
+      check(te_cheb_spec_by_name(sp->cli_name) == sp, "cheb spec by name");
+  }
+  check(te_cheb_spec_by_name("nonexistent") == NULL, "cheb spec unknown");
+
+  /* 2. Sweep & build a 3D Chebyshev payload on an analytic 1-AU orbit */
+  static const TeChebCandidate cands3d[] = {
+      {10, 64.0}, {14, 64.0}, {16, 32.0}, {18, 64.0}};
+  TeChebBodySpec spec3d = {
+      TE_BODY_MARS, "mars", 3, TE_CHEB_METRIC_KM, 1e-2, 500u,
+      cands3d,      4u,     NULL, 0u};
+
+  TeChebFitResult res3d;
+  int rc = te_cheb_sweep_and_build(&spec3d, 2451545.0, 2451545.0 + 365.25,
+                                   analytic_orbit_3d, NULL, 1000u, 0, &res3d);
+  check(rc == 0 && res3d.payload_buf != NULL, "cheb sweep 3D analytic orbit");
+  if (rc == 0) {
+    check(res3d.max_err < 1e-2, "cheb 3D max pos error < 0.01 km");
+    check(res3d.max_rate < 1e-6, "cheb 3D max vel error < 1e-6 km/s");
+    /* Round-trip through te_open_memory in TE_LOAD_MEMORY mode */
+    TeEph eph = {0};
+    check(te_open_memory(res3d.payload_buf, res3d.payload_size, TE_LOAD_MEMORY,
+                         &eph) == 0,
+          "open generated 3D Chebyshev via te_open_memory");
+    double p[3], v[3], rp[3], rv[3];
+    double jed = 2451600.25;
+    analytic_orbit_3d(NULL, jed, rp, rv);
+    check(te_eval_body(&eph, TE_BODY_MARS, jed, p, v) == 0,
+          "eval generated 3D Chebyshev");
+    double dp = sqrt((p[0] - rp[0]) * (p[0] - rp[0]) +
+                     (p[1] - rp[1]) * (p[1] - rp[1]) +
+                     (p[2] - rp[2]) * (p[2] - rp[2]));
+    check(dp < 1e-2, "generated 3D Chebyshev matches analytic orbit");
+    te_close(&eph);
+    free(res3d.payload_buf);
+  }
+
+  /* 3. Sweep & build a 2D Nutation Chebyshev payload via block_cands sweep */
+  static const double bcands2d[] = {16.0, 32.0};
+  TeChebBodySpec spec2d = {
+      TE_BODY_NUTATION, "nutation", 2, TE_CHEB_METRIC_ARCSEC, 1e-4, 500u,
+      NULL,             0u,         bcands2d, 2u};
+
+  TeChebFitResult res2d;
+  rc = te_cheb_sweep_and_build(&spec2d, 2451545.0, 2451545.0 + 180.0,
+                               analytic_nut_2d, NULL, 500u, 0, &res2d);
+  check(rc == 0 && res2d.payload_buf != NULL, "cheb sweep 2D analytic nutation");
+  if (rc == 0) {
+    check(res2d.max_err < 1e-4, "cheb 2D max error < 0.1 mas");
+    free(res2d.payload_buf);
+  }
+}
+
+static void test_gen_math_in_process(void) {
+  /* 1. Cholesky factorization & solve on a known 3x3 SPD system */
+  {
+    double A[9] = {4.0, 2.0, 2.0, 2.0, 10.0, 5.0, 2.0, 5.0, 14.0};
+    double b[3] = {14.0, 37.0, 54.0}; /* exact x = {1, 2, 3} */
+    double x[3] = {0};
+    check(gm_cholesky_factor(3, A) == 0, "gm_cholesky_factor SPD");
+    gm_cholesky_solve(3, A, b, x);
+    check(fabs(x[0] - 1.0) < 1e-12 && fabs(x[1] - 2.0) < 1e-12 &&
+              fabs(x[2] - 3.0) < 1e-12,
+          "gm_cholesky_solve exact solution");
+    double bad[4] = {1.0, 2.0, 2.0, 1.0}; /* indefinite */
+    check(gm_cholesky_factor(2, bad) < 0, "gm_cholesky_factor rejects non-SPD");
+  }
+
+  /* 2. FFT + NAFF frequency recovery on a synthetic two-tone signal */
+  {
+    const int N = 2048;
+    const double f1 = 1.2345, f2 = 3.789;
+    double *t = (double *)malloc((size_t)N * sizeof(double));
+    double *y = (double *)malloc((size_t)N * sizeof(double));
+    for (int i = 0; i < N; ++i) {
+      t[i] = -50.0 + 100.0 * ((double)i / (double)(N - 1));
+      y[i] = 5.0 * cos(GM_TWO_PI * f1 * t[i] + 0.3) +
+             2.0 * sin(GM_TWO_PI * f2 * t[i] - 0.7);
+    }
+    GmFreqBasis fb;
+    check(gm_freq_basis_init(&fb, 16, 0.05, 8.0, 0.02, 0.001) == 0,
+          "gm_freq_basis_init");
+    gm_add_residual_naff_freqs(&fb, N, t, y, 2, 0u, 2048);
+    check(fb.count == 2, "NAFF finds 2 tones");
+    if (fb.count == 2) {
+      double e1 = fmin(fabs(fb.list[0].freq_cy_yr - f1),
+                       fabs(fb.list[1].freq_cy_yr - f1));
+      double e2 = fmin(fabs(fb.list[0].freq_cy_yr - f2),
+                       fabs(fb.list[1].freq_cy_yr - f2));
+      check(e1 < 1e-4 && e2 < 1e-4, "NAFF refines frequencies to < 1e-4 cy/yr");
+    }
+    gm_freq_basis_free(&fb);
+    free(t);
+    free(y);
+  }
+
+  /* 3. Cartesian -> equinoctial -> OuterPoisHdr -> te_open_memory round-trip */
+  {
+    /* Inclined, eccentric ICRF state around SSB */
+    double pos[3] = {1.2 * GM_AU_KM, 0.4 * GM_AU_KM, 0.15 * GM_AU_KM};
+    double vel[3] = {-8.5, 24.0, 3.2};
+    double a_au, lam_rad, k, h, q, p;
+    gm_state_to_equinoctial(pos, vel, GM_MU_SSB, &a_au, &lam_rad, &k, &h, &q,
+                            &p);
+
+    /* Pack constant equinoctial elements into a 0-freq OuterPoisHdr and decode via te441 */
+    unsigned char buf[sizeof(OuterPoisHdr) + 6 * sizeof(double)];
+    memset(buf, 0, sizeof(buf));
+    OuterPoisHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "JUPTPOIS", 8);
+    hdr.version = 1u;
+    hdr.poly_deg = 0u;
+    hdr.n_freqs = 0u;
+    hdr.n_cols = 1u;
+    hdr.t_start = 2451545.0;
+    hdr.t_end = 2451546.0;
+    hdr.t_mid = 2451545.5;
+    hdr.t_half_yr = 1.0;
+    double elems[6] = {a_au, lam_rad * GM_RAD_TO_DEG, k, h, q, p};
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(hdr), elems, sizeof(elems));
+
+    TeEph eph = {0};
+    double out_pos[3] = {0};
+    check(te_open_memory(buf, sizeof(buf), TE_LOAD_MEMORY, &eph) == 0,
+          "open equinoctial round-trip via te_open_memory");
+    check(te_eval_body(&eph, TE_BODY_JUPITER, 2451545.5, out_pos, NULL) == 0,
+          "eval equinoctial round-trip");
+    double err_km = sqrt((out_pos[0] - pos[0]) * (out_pos[0] - pos[0]) +
+                         (out_pos[1] - pos[1]) * (out_pos[1] - pos[1]) +
+                         (out_pos[2] - pos[2]) * (out_pos[2] - pos[2]));
+    check(err_km < 1e-6, "Cartesian -> equinoctial -> te441 round-trip < 1 mm");
+    te_close(&eph);
+  }
+}
+
+int main(void) {
+  test_cheb_builder_analytic();
+  test_gen_math_in_process();
+  if (fail_count > 0) {
+    fprintf(stderr, "FAILED: %d check(s) failed.\n", fail_count);
+    return 1;
+  }
+  printf("Generator in-process test suite (cheb_builder + gen_math): ALL TESTS PASSED.\n");
+  return 0;
+}

@@ -50,7 +50,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 
 #define TE441_DE441_AU_KM  149597870.7
 #define TE441_DE441_EMRAT  81.3005682214972154
@@ -153,6 +152,17 @@ typedef struct {
  *   -4 : truncated or unreadable file payload
  */
 int te_open(const char *path, TeLoadMode mode, TeEph *eph);
+
+/*
+ * Open an ephemeris directly from a caller-owned memory buffer containing any
+ * supported format (TE441c, TE441p, standalone Chebyshev/Poisson, or JPL DE).
+ *   - In TE_LOAD_STREAM mode (or for JPL DE buffers), `buf` must remain valid
+ *     and unmodified until te_close(eph) is called.
+ *   - In TE_LOAD_MEMORY mode (and for all Poisson payloads), data is copied
+ *     into internal allocations and `buf` may be freed after te_open_memory().
+ * Returns 0 on success, or the same negative error codes as te_open().
+ */
+int te_open_memory(const void *buf, size_t size, TeLoadMode mode, TeEph *eph);
 
 /*
  * Close an open ephemeris handle and release all resources.

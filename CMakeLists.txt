@@ -37,6 +37,7 @@ endfunction()
 # ---- Core universal ephemeris reader library ----
 add_library(te441 STATIC
     src/te441.c
+    src/te441_format.c
 )
 add_library(te441::te441 ALIAS te441)
 target_compile_features(te441 PUBLIC c_std_17)
@@ -74,50 +75,78 @@ if(TE441_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_te441.c"
     enable_testing()
     add_executable(test_te441 tests/test_te441.c)
     target_compile_features(test_te441 PRIVATE c_std_17)
+    target_include_directories(test_te441 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_te441 PRIVATE te441 de441_constants)
     te441_apply_warnings(test_te441)
     add_test(NAME te441_suite COMMAND test_te441 "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+# ---- Shared generator libraries (used by CLI generators & CTest) ----
+if((TE441_BUILD_GENERATORS OR TE441_BUILD_TESTS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators/cheb_builder.c")
+    add_library(cheb_builder STATIC
+        tools/generators/cheb_builder.c
+    )
+    target_compile_features(cheb_builder PUBLIC c_std_17)
+    target_include_directories(cheb_builder PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(cheb_builder PUBLIC te441)
+    te441_apply_warnings(cheb_builder)
+endif()
+
+if((TE441_BUILD_GENERATORS OR TE441_BUILD_TESTS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators/gen_math.c")
+    find_package(OpenMP)
+    add_library(gen_math STATIC
+        tools/generators/gen_math.c
+    )
+    target_compile_features(gen_math PUBLIC c_std_17)
+    target_include_directories(gen_math PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+    target_link_libraries(gen_math PUBLIC te441)
+    if(OpenMP_C_FOUND)
+        target_link_libraries(gen_math PUBLIC OpenMP::OpenMP_C)
+    endif()
+    te441_apply_warnings(gen_math)
+endif()
+
+if(TE441_BUILD_TESTS AND TARGET cheb_builder AND TARGET gen_math AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generators.c")
+    add_executable(test_generators tests/test_generators.c)
+    target_compile_features(test_generators PRIVATE c_std_17)
+    target_link_libraries(test_generators PRIVATE cheb_builder gen_math te441)
+    te441_apply_warnings(test_generators)
+    add_test(NAME te441_generators COMMAND test_generators)
 endif()
 
 # ---- Optional bundle packer tool ----
 if((TE441_BUILD_TOOLS OR TE441_BUILD_GENERATORS) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_te441.c")
     add_executable(pack_te441 tools/pack_te441.c)
     target_compile_features(pack_te441 PRIVATE c_std_17)
-    target_include_directories(pack_te441 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_include_directories(pack_te441 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(pack_te441 PRIVATE te441)
     te441_apply_warnings(pack_te441)
 endif()
 
-# ---- Optional full suite of 27 DE441 generators (outputs to data/) ----
+# ---- Optional DE441 generators (outputs to data/) ----
 if(TE441_BUILD_GENERATORS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generators")
     find_package(OpenMP)
 
+    # Unified Chebyshev generator CLI (all 13 bodies)
+    add_executable(build_te441_cheb tools/generators/build_te441_cheb.c)
+    target_compile_features(build_te441_cheb PRIVATE c_std_17)
+    target_link_libraries(build_te441_cheb PRIVATE cheb_builder te441)
+    te441_apply_warnings(build_te441_cheb)
+
+    # Constants & consolidated Poisson generators
     set(TE441_GENERATOR_SOURCES
         tools/generators/build_de441_constants.c
-        tools/generators/build_mercury_cheb.c
-        tools/generators/build_mercury_poisson.c
-        tools/generators/build_venus_cheb.c
-        tools/generators/build_venus_poisson.c
-        tools/generators/build_emb_cheb.c
-        tools/generators/build_emb_poisson.c
-        tools/generators/build_mars_cheb.c
-        tools/generators/build_mars_poisson.c
-        tools/generators/build_jupiter_cheb.c
-        tools/generators/build_jupiter_poisson.c
-        tools/generators/build_saturn_cheb.c
-        tools/generators/build_saturn_poisson.c
-        tools/generators/build_uranus_cheb.c
-        tools/generators/build_uranus_poisson.c
-        tools/generators/build_neptune_cheb.c
-        tools/generators/build_neptune_poisson.c
-        tools/generators/build_pluto_cheb.c
-        tools/generators/build_pluto_poisson.c
-        tools/generators/build_moon_cheb.c
+        tools/generators/build_inner_poisson.c
+        tools/generators/build_outer_poisson.c
         tools/generators/build_moon_poisson.c
-        tools/generators/build_sun_cheb.c
         tools/generators/gen_sun_poisson.c
-        tools/generators/build_nutation_cheb.c
         tools/generators/build_nutation_poisson.c
-        tools/generators/build_libration_cheb.c
         tools/generators/build_libration_poisson.c
     )
 
@@ -125,9 +154,9 @@ if(TE441_BUILD_GENERATORS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generato
         get_filename_component(gen_name "${gen_src}" NAME_WE)
         add_executable(${gen_name} "${gen_src}")
         target_compile_features(${gen_name} PRIVATE c_std_17)
+        target_link_libraries(${gen_name} PRIVATE gen_math te441)
         te441_apply_warnings(${gen_name})
         if(NOT MSVC)
-            target_compile_options(${gen_name} PRIVATE -Wno-unused-result)
             target_link_libraries(${gen_name} PRIVATE m)
         endif()
         if(OpenMP_C_FOUND)

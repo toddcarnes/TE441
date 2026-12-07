@@ -48,16 +48,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gen_math.h"
 #include "gen_mkdir.h"
-
-/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
-static int seek64(FILE *fp, int64_t off, int origin) {
-#if defined(_WIN32)
-    return _fseeki64(fp, off, origin);
-#else
-    return fseeko(fp, (off_t)off, origin);
-#endif
-}
+#include "te441.h"
+#include "te441_format.h"
 
 #ifdef _OPENMP
   #include <omp.h>
@@ -67,9 +61,6 @@ static int seek64(FILE *fp, int64_t off, int origin) {
   #define M_PI 3.14159265358979323846264338327950288
 #endif
 
-#define REC_DOUBLES     1018
-#define REC_BYTES       (REC_DOUBLES * (int64_t)sizeof(double))
-#define DE_NUT_INDEX    11
 #define SEC_PER_DAY     86400.0
 #define JULIAN_YEAR     365.25
 #define SEC_PER_JYR     (JULIAN_YEAR * SEC_PER_DAY)
@@ -85,109 +76,6 @@ static int seek64(FILE *fp, int64_t off, int origin) {
 #define RIDGE_ALPHA     1e-10
 #define PRUNE_THRESH_AS 0.00030 /* 0.30 mas -> ultra-compact ~5-8 KB! */
 #define MAX_TERMS       1600
-
-typedef struct {
-    char     magic[8];      /* "NUT_POIS" */
-    uint32_t version;       /* 1 */
-    uint32_t arg_poly_deg;  /* 3 */
-    uint32_t poly_deg;      /* Secular polynomial degree (4) */
-    uint32_t n_terms;
-    uint32_t n_cols;
-    uint32_t reserved;      /* 0 */
-    double   t_start;
-    double   t_end;
-    double   t_mid;
-    double   t_half_yr;
-} NutPoissonHeader;
-
-typedef struct {
-    int8_t   il;
-    int8_t   ilp;
-    int8_t   iF;
-    int8_t   iD;
-    int8_t   iOm;
-    uint8_t  deg;
-    uint16_t reserved;
-} NutPoissonTerm;
-
-_Static_assert(sizeof(NutPoissonHeader) == 64, "NutPoissonHeader must be 64 bytes");
-_Static_assert(sizeof(NutPoissonTerm) == 8, "NutPoissonTerm must be 8 bytes");
-
-typedef struct {
-    FILE   *fp;
-    double  ss[3];
-    int32_t ipt[3];
-    int64_t max_rec;
-    int64_t cached;
-    double  rec[REC_DOUBLES];
-} De441Nut;
-
-/* Fetch the cached 32-day DE441 record and evaluate the target via Chebyshev recurrence. */
-static int de441_nut_eval(De441Nut *d, double jed, double val[2], double rate[2]) {
-    int64_t r = (int64_t)floor((jed - d->ss[0]) / d->ss[2]);
-    if (r < 0) r = 0;
-    if (r > d->max_rec) r = d->max_rec;
-    if (r != d->cached) {
-        if (seek64(d->fp, (2 + r) * REC_BYTES, SEEK_SET) != 0 ||
-            fread(d->rec, sizeof(double), REC_DOUBLES, d->fp) != REC_DOUBLES) return -1;
-        d->cached = r;
-    }
-    int offset = d->ipt[0] - 1, ncoeff = d->ipt[1], nsub = d->ipt[2];
-    double dt = jed - d->rec[0], sub_len = d->ss[2] / (double)nsub;
-    int sub_idx = (int)floor(dt / sub_len);
-    if (sub_idx < 0) sub_idx = 0;
-    if (sub_idx >= nsub) sub_idx = nsub - 1;
-    double x = (2.0 * (dt - sub_idx * sub_len) / sub_len) - 1.0;
-    if (x < -1.0) x = -1.0;
-    if (x > 1.0) x = 1.0;
-    double vscale = 2.0 / (sub_len * SEC_PER_DAY), two_x = 2.0 * x;
-    int base = offset + sub_idx * 2 * ncoeff;
-    for (int a = 0; a < 2; ++a) {
-        const double *c = &d->rec[base + a * ncoeff];
-        double t0 = 1.0, t1 = x, d0 = 0.0, d1 = 1.0;
-        double p = c[0] + c[1] * x, v = c[1];
-        for (int k = 2; k < ncoeff; ++k) {
-            double tk = two_x * t1 - t0;
-            double dk = 2.0 * t1 + two_x * d1 - d0;
-            p += c[k] * tk; v += c[k] * dk;
-            t0 = t1; t1 = tk; d0 = d1; d1 = dk;
-        }
-        val[a] = p;
-        if (rate) rate[a] = v * vscale;
-    }
-    return 0;
-}
-
-/* In-place dense lower-triangular Cholesky factorization (A = L * L^T) of the normal matrix. */
-static int cholesky_factor(int n, double *A) {
-    for (int j = 0; j < n; ++j) {
-        double sum = A[(size_t)j * n + j];
-        for (int k = 0; k < j; ++k) { double v = A[(size_t)j * n + k]; sum -= v * v; }
-        if (sum <= 0.0) return -1;
-        double diag = sqrt(sum), inv_d = 1.0 / diag;
-        A[(size_t)j * n + j] = diag;
-        for (int i = j + 1; i < n; ++i) {
-            double s = A[(size_t)i * n + j];
-            for (int k = 0; k < j; ++k) s -= A[(size_t)i * n + k] * A[(size_t)j * n + k];
-            A[(size_t)i * n + j] = s * inv_d;
-        }
-    }
-    return 0;
-}
-
-/* Solve L * L^T * x = b via forward and backward triangular substitution. */
-static void cholesky_solve(int n, const double *L, const double *b, double *x) {
-    for (int i = 0; i < n; ++i) {
-        double s = b[i];
-        for (int k = 0; k < i; ++k) s -= L[(size_t)i * n + k] * x[k];
-        x[i] = s / L[(size_t)i * n + i];
-    }
-    for (int i = n - 1; i >= 0; --i) {
-        double s = x[i];
-        for (int k = i + 1; k < n; ++k) s -= L[(size_t)k * n + i] * x[k];
-        x[i] = s / L[(size_t)i * n + i];
-    }
-}
 
 /* Convert cubic polynomial in T = (jed - 2451545.0)/36525.0 (arcsec)
  * to exact cubic polynomial in tau = (jed - t_mid)/(365.25*t_half_yr) (radians). */
@@ -210,7 +98,7 @@ static double eval_poly3(const double c[4], double tau, double inv_half, double 
 }
 
 /* Add a candidate periodic term/frequency if within band limits and Rayleigh-separated from existing lines. */
-static void add_nut_term(NutPoissonTerm *list, int *count, const double rates[5],
+static void add_nut_term(NutPoisTerm *list, int *count, const double rates[5],
                          int il, int ilp, int iF, int iD, int iOm, uint8_t deg) {
     int sign = 0;
     if (il != 0) sign = (il > 0) ? 1 : -1;
@@ -243,7 +131,7 @@ static void add_nut_term(NutPoissonTerm *list, int *count, const double rates[5]
 
 /* Assemble and solve the ridge-regularized multi-target normal equations (X^T X + alpha*I) C = X^T Y. */
 static int fit_nut(int n_samples, const double *tau, double *arg_vals[5], double *targets[2],
-                   const NutPoissonTerm *terms, int n_terms, int poly_deg,
+                   const NutPoisTerm *terms, int n_terms, int poly_deg,
                    int *out_n_cols, double **out_coeffs) {
     int n_cols = poly_deg + 1;
     for (int i = 0; i < n_terms; ++i) n_cols += 2 * ((int)terms[i].deg + 1);
@@ -266,7 +154,7 @@ static int fit_nut(int n_samples, const double *tau, double *arg_vals[5], double
     int fi;
     #pragma omp parallel for schedule(static)
     for (fi = 0; fi < n_terms; ++fi) {
-        const NutPoissonTerm *t = &terms[fi];
+        const NutPoisTerm *t = &terms[fi];
         int bc = starts[fi];
         double *c0 = &col_data[(size_t)bc * n_samples];
         double *s0 = &col_data[(size_t)(bc + 1) * n_samples];
@@ -304,9 +192,9 @@ static int fit_nut(int n_samples, const double *tau, double *arg_vals[5], double
     }
     free(col_data);
     for (int r = poly_deg + 1; r < n_cols; ++r) ATA[(size_t)r * n_cols + r] += RIDGE_ALPHA;
-    int rc = cholesky_factor(n_cols, ATA);
+    int rc = gm_cholesky_factor(n_cols, ATA);
     if (rc == 0) {
-        for (int e = 0; e < 2; ++e) cholesky_solve(n_cols, ATA, &ATb[(size_t)e*n_cols], &coeffs[(size_t)e*n_cols]);
+        for (int e = 0; e < 2; ++e) gm_cholesky_solve(n_cols, ATA, &ATb[(size_t)e*n_cols], &coeffs[(size_t)e*n_cols]);
     }
     free(ATA); free(ATb);
     if (rc != 0) { free(coeffs); return -1; }
@@ -314,73 +202,18 @@ static int fit_nut(int n_samples, const double *tau, double *arg_vals[5], double
     return 0;
 }
 
-/* Independent in-builder evaluator reconstructing states and exact analytical rates for verification. */
-static void eval_nut_poisson(const NutPoissonHeader *h, const double *arg_poly,
-                             const NutPoissonTerm *terms, const double *coeffs,
-                             double jed, double val[2], double rate[2]) {
-    double t_yr = (jed - h->t_mid) / JULIAN_YEAR;
-    double inv_half = 1.0 / h->t_half_yr, tau = t_yr * inv_half;
-    double inv_sec = 1.0 / SEC_PER_JYR;
-    double args[5], dargs[5];
-    for (int a = 0; a < 5; ++a) args[a] = eval_poly3(&arg_poly[a * 4], tau, inv_half, rate ? &dargs[a] : NULL);
-
-    uint32_t nc = h->n_cols;
-    val[0] = val[1] = 0.0;
-    double dr[2] = { 0.0, 0.0 };
-    double tp = 1.0, tp_prev = 0.0;
-    for (uint32_t p = 0; p <= h->poly_deg; ++p) {
-        double dp = (p > 0) ? ((double)p * tp_prev * inv_half) : 0.0;
-        for (int e = 0; e < 2; ++e) {
-            double cv = coeffs[(size_t)e * nc + p];
-            val[e] += cv * tp;
-            if (rate && p > 0) dr[e] += cv * dp;
-        }
-        tp_prev = tp; tp *= tau;
-    }
-    uint32_t col = h->poly_deg + 1;
-    for (uint32_t i = 0; i < h->n_terms; ++i) {
-        const NutPoissonTerm *t = &terms[i];
-        double ang = t->il*args[0] + t->ilp*args[1] + t->iF*args[2] + t->iD*args[3] + t->iOm*args[4];
-        double c = cos(ang), s = sin(ang), dang = 0.0;
-        if (rate) dang = t->il*dargs[0] + t->ilp*dargs[1] + t->iF*dargs[2] + t->iD*dargs[3] + t->iOm*dargs[4];
-        double mp = 1.0, mp_prev = 0.0;
-        for (uint32_t m = 0; m <= t->deg; ++m) {
-            double tc = mp * c, ts = mp * s;
-            if (rate) {
-                double dm = (m > 0) ? ((double)m * mp_prev * inv_half) : 0.0;
-                double dtc = dm * c - dang * ts, dts = dm * s + dang * tc;
-                for (int e = 0; e < 2; ++e) {
-                    const double *row = &coeffs[(size_t)e * nc + col];
-                    val[e] += row[0]*tc + row[1]*ts;
-                    dr[e]  += row[0]*dtc + row[1]*dts;
-                }
-            } else {
-                for (int e = 0; e < 2; ++e) {
-                    const double *row = &coeffs[(size_t)e * nc + col];
-                    val[e] += row[0]*tc + row[1]*ts;
-                }
-            }
-            col += 2; mp_prev = mp; mp *= tau;
-        }
-    }
-    if (rate) { rate[0] = dr[0] * inv_sec; rate[1] = dr[1] * inv_sec; }
-}
-
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     const char *eph_path = (argc > 1) ? argv[1] : "DE441.eph";
     const char *out_path = (argc > 2) ? argv[2] : "data/Poisson/nutation_poisson.bin";
 
-    De441Nut d; memset(&d, 0, sizeof(d)); d.cached = -1;
-    d.fp = fopen(eph_path, "rb");
-    if (!d.fp) { perror("open"); return 1; }
-    int32_t ipt_all[12][3];
-    seek64(d.fp, 2652, SEEK_SET); fread(d.ss, sizeof(double), 3, d.fp);
-    seek64(d.fp, 20, SEEK_CUR);   fread(ipt_all, sizeof(int32_t), 36, d.fp);
-    memcpy(d.ipt, ipt_all[DE_NUT_INDEX], 12);
-    d.max_rec = (int64_t)llround((d.ss[1] - d.ss[0]) / d.ss[2]) - 1;
+    TeEph eph = {0};
+    if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
+        fprintf(stderr, "ERROR: failed to open %s\n", eph_path);
+        return 1;
+    }
 
-    double t_start = d.ss[0], t_end = d.ss[1], t_mid = 0.5*(t_start + t_end);
+    double t_start = eph.info.t_start, t_end = eph.info.t_end, t_mid = 0.5*(t_start + t_end);
     double t_half_yr = 0.5*(t_end - t_start) / JULIAN_YEAR, span = t_end - t_start;
 
     /* Exact IAU 1980 fundamental arguments (Seidelmann 1982, arcsec in T Julian centuries from J2000.0) */
@@ -413,13 +246,12 @@ int main(int argc, char **argv) {
         tau[i] = ((jed - t_mid) / JULIAN_YEAR) / t_half_yr;
         for (int a = 0; a < 5; ++a) arg_vals[a][i] = eval_poly3(&arg_poly[a * 4], tau[i], 1.0 / t_half_yr, NULL);
         double nv[2];
-        de441_nut_eval(&d, jed, nv, NULL);
+        te_eval_nutation(&eph, jed, nv, NULL);
         targets[0][i] = nv[0]; targets[1][i] = nv[1];
     }
 
-    /* Build complete IAU 1980 Delaunay candidate grid (ordered by total order so
-     * all iOm=0,1,2 primary terms come first, including 2F-2D+2Om, 2F+2Om, 2Om!) */
-    NutPoissonTerm terms[MAX_TERMS];
+    /* Build complete IAU 1980 Delaunay candidate grid */
+    NutPoisTerm terms[MAX_TERMS];
     int n_terms = 0;
     for (int target_ord = 1; target_ord <= 8; ++target_ord) {
         for (int iOm = 0; iOm <= 2; ++iOm) {
@@ -433,7 +265,6 @@ int main(int argc, char **argv) {
                             if (abs(il) + abs(ilp) > 3) continue;
                             if (target_ord >= 7 && abs(iD) % 2 != 0) continue;
                             uint8_t deg = (ord <= 5) ? 1u : 0u;
-                            /* Give deg=3 to top primary terms to absorb any T^2/T^3 argument drift over 30 kyr */
                             if (ord <= 2 || (iF == 2 && iD == -2 && iOm == 2 && il == 0 && ilp == 0) ||
                                 (iF == 2 && iD == 0 && iOm == 2 && il == 0 && ilp == 0) ||
                                 (iF == 2 && iD == -2 && iOm == 1 && il == 0 && ilp == 0) ||
@@ -450,11 +281,11 @@ int main(int argc, char **argv) {
     printf("Pass 1: %d candidate Delaunay nutation terms...\n", n_terms);
     int n_cols = 0; double *coeffs = NULL;
     if (fit_nut(N_FIT_SAMPLES, tau, arg_vals, targets, terms, n_terms, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
-        fprintf(stderr, "Pass 1 failed\n"); return 1;
+        fprintf(stderr, "Pass 1 failed\n"); te_close(&eph); return 1;
     }
 
-    /* Prune negligible terms (< 0.05 mas) */
-    NutPoissonTerm pruned[MAX_TERMS];
+    /* Prune negligible terms */
+    NutPoisTerm pruned[MAX_TERMS];
     int n_pruned = 0;
     int col = SEC_POLY_DEG + 1;
     for (int f = 0; f < n_terms; ++f) {
@@ -473,11 +304,11 @@ int main(int argc, char **argv) {
     }
     free(coeffs); coeffs = NULL;
     if (fit_nut(N_FIT_SAMPLES, tau, arg_vals, targets, pruned, n_pruned, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
-        fprintf(stderr, "Pass 2 failed\n"); return 1;
+        fprintf(stderr, "Pass 2 failed\n"); te_close(&eph); return 1;
     }
     printf("Pass 2 (pruned >= %.5f\"): %d terms -> %d cols\n", PRUNE_THRESH_AS, n_pruned, n_cols);
 
-    NutPoissonHeader hdr; memset(&hdr, 0, sizeof(hdr));
+    ArgPoisHdr hdr; memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, "NUT_POIS", 8);
     hdr.version = 1u; hdr.arg_poly_deg = ARG_POLY_DEG; hdr.poly_deg = SEC_POLY_DEG;
     hdr.n_terms = (uint32_t)n_pruned; hdr.n_cols = (uint32_t)n_cols;
@@ -485,31 +316,38 @@ int main(int argc, char **argv) {
 
     te_ensure_parent_dirs(out_path);
     FILE *out = fopen(out_path, "wb");
-    if (!out) { perror("open out"); return 1; }
-    fwrite(&hdr, sizeof(hdr), 1, out);
-    fwrite(arg_poly, sizeof(double), N_ARG_POLYS * 4, out);
-    fwrite(pruned, sizeof(NutPoissonTerm), (size_t)n_pruned, out);
-    fwrite(coeffs, sizeof(double), 2u * (size_t)n_cols, out);
-    fclose(out);
+    if (!out) { perror("open out"); te_close(&eph); return 1; }
+    int wok = (fwrite(&hdr, sizeof(hdr), 1, out) == 1 &&
+               fwrite(arg_poly, sizeof(double), N_ARG_POLYS * 4, out) == N_ARG_POLYS * 4 &&
+               fwrite(pruned, sizeof(NutPoisTerm), (size_t)n_pruned, out) == (size_t)n_pruned &&
+               fwrite(coeffs, sizeof(double), 2u * (size_t)n_cols, out) == 2u * (size_t)n_cols);
+    if (fclose(out) != 0) wok = 0;
+    if (!wok) { fprintf(stderr, "ERROR: write failed\n"); te_close(&eph); return 1; }
 
-    size_t total_b = sizeof(hdr) + N_ARG_POLYS*4*sizeof(double) + (size_t)n_pruned*sizeof(NutPoissonTerm) + 2u*(size_t)n_cols*sizeof(double);
+    size_t total_b = sizeof(hdr) + N_ARG_POLYS*4*sizeof(double) + (size_t)n_pruned*sizeof(NutPoisTerm) + 2u*(size_t)n_cols*sizeof(double);
     printf("Wrote %s (%zu bytes, %.2f KB)\n", out_path, total_b, (double)total_b / 1024.0);
 
-    /* Direct 50,000-epoch verification vs DE441.eph */
+    /* Direct 50,000-epoch verification via te441 against DE441.eph */
+    TeEph gen = {0};
+    if (te_open(out_path, TE_LOAD_MEMORY, &gen) != 0) {
+        fprintf(stderr, "ERROR: te_open failed on %s\n", out_path);
+        te_close(&eph); return 1;
+    }
     double sum_e2 = 0.0, max_e = 0.0, worst_jed = t_start;
     double sum_r2 = 0.0, max_r = 0.0;
     for (int i = 0; i < VERIFY_EPOCHS; ++i) {
         double jed = (i == 0) ? t_start : ((i == VERIFY_EPOCHS - 1) ? t_end :
                      t_start + (((double)i + 0.3719) / (double)VERIFY_EPOCHS) * span);
         double rv[2], rr[2], fv[2], fr[2];
-        de441_nut_eval(&d, jed, rv, rr);
-        eval_nut_poisson(&hdr, arg_poly, pruned, coeffs, jed, fv, fr);
+        te_eval_nutation(&eph, jed, rv, rr);
+        te_eval_nutation(&gen, jed, fv, fr);
         double e = hypot(fv[0] - rv[0], fv[1] - rv[1]) * RAD_TO_ARCSEC;
         double r = hypot(fr[0] - rr[0], fr[1] - rr[1]) * RAD_TO_ARCSEC;
         sum_e2 += e * e; if (e > max_e) { max_e = e; worst_jed = jed; }
         sum_r2 += r * r; if (r > max_r) max_r = r;
     }
-    printf("50,000-epoch verification vs DE441.eph:\n");
+    te_close(&gen);
+    printf("50,000-epoch verification vs DE441.eph (via te441):\n");
     printf("  Nutation Error : RMS = %.6f\" (%.4f mas) | Max = %.6f\" (%.4f mas) at JED %.2f\n",
            sqrt(sum_e2 / VERIFY_EPOCHS), sqrt(sum_e2 / VERIFY_EPOCHS) * 1000.0,
            max_e, max_e * 1000.0, worst_jed);
@@ -519,6 +357,6 @@ int main(int argc, char **argv) {
     free(tau); free(coeffs);
     for (int a = 0; a < 5; ++a) free(arg_vals[a]);
     for (int e = 0; e < 2; ++e) free(targets[e]);
-    fclose(d.fp);
+    te_close(&eph);
     return 0;
 }

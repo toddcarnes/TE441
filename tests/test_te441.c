@@ -44,6 +44,7 @@
 
 #include "de441_constants.h"
 #include "te441.h"
+#include "te441_format.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -96,17 +97,23 @@ static double ang_err_as(const double r_ref[3], const double r_est[3]) {
     return atan2(cross, dot) * RAD_TO_ARCSEC;
 }
 
-static int write_bytes(const char *path, const void *buf, size_t len) {
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return -1;
-    int ok = (fwrite(buf, 1, len, fp) == len) ? 0 : -1;
-    if (fclose(fp) != 0) ok = -1;
-    return ok;
+static unsigned char *read_entire_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz <= 0 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz);
+    if (!buf) { fclose(fp); return NULL; }
+    if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) { free(buf); fclose(fp); return NULL; }
+    fclose(fp);
+    *out_len = (size_t)sz;
+    return buf;
 }
 
-/* Negative tests for malformed/corrupt container, payload, and JPL headers. */
+/* Negative tests for malformed/corrupt container, payload, and JPL headers
+ * via te_open_memory() (zero temp files). */
 static void test_malformed_inputs(const char *valid_tep_path) {
-    const char *tmp = "te441_malformed_test.tmp";
     TeEph bad = {0};
 
     /* Read valid TE441p header + TOC as a template */
@@ -128,8 +135,8 @@ static void test_malformed_inputs(const char *valid_tep_path) {
         h.n_constants = 10u;
         memcpy(buf, &h, sizeof(h));
         memcpy(buf + sizeof(h), toc, sizeof(toc));
-        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write const_offset overflow");
-        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject const_offset uint64 overflow");
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) < 0,
+              "reject const_offset uint64 overflow");
         te_close(&bad);
     }
 
@@ -146,8 +153,8 @@ static void test_malformed_inputs(const char *valid_tep_path) {
         t[0].byte_size = 64ULL;
         memcpy(buf, &h, sizeof(h));
         memcpy(buf + sizeof(h), t, sizeof(t));
-        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write toc overflow");
-        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject toc offset+size uint64 overflow");
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) < 0,
+              "reject toc offset+size uint64 overflow");
         te_close(&bad);
     }
 
@@ -168,31 +175,33 @@ static void test_malformed_inputs(const char *valid_tep_path) {
         memcpy(buf, &h, sizeof(h));
         memcpy(buf + sizeof(h), t, sizeof(t));
         /* Minimal valid 0-term SUN_POIS payload (56 + 3*16 = 104 bytes) */
-        unsigned char sun_p[104];
+        unsigned char sun_p[sizeof(SunPoisHdr) + 3 * 2 * sizeof(double)];
         memset(sun_p, 0, sizeof(sun_p));
-        memcpy(sun_p, "SUN_POIS", 8);
-        uint32_t ver = 1u;
-        double ts = 1.0;
-        memcpy(sun_p + 8, &ver, 4);
-        memcpy(sun_p + 48, &ts, 8);
+        SunPoisHdr sh;
+        memset(&sh, 0, sizeof(sh));
+        memcpy(sh.magic, "SUN_POIS", 8);
+        sh.version = 1u;
+        sh.time_scale = 1.0;
+        memcpy(sun_p, &sh, sizeof(sh));
         memcpy(buf + t[0].byte_offset, sun_p, sizeof(sun_p));
-        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write duplicate body_id");
-        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject duplicate body_id in TOC");
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) < 0,
+              "reject duplicate body_id in TOC");
         te_close(&bad);
     }
 
     /* 4. Truncated Poisson payload (byte_size too small for n_terms) */
     {
-        unsigned char sun_p[104];
+        unsigned char sun_p[sizeof(SunPoisHdr) + 3 * 2 * sizeof(double)];
         memset(sun_p, 0, sizeof(sun_p));
-        memcpy(sun_p, "SUN_POIS", 8);
-        uint32_t ver = 1u, nterms = 500u;
-        double ts = 1.0;
-        memcpy(sun_p + 8, &ver, 4);
-        memcpy(sun_p + 12, &nterms, 4);
-        memcpy(sun_p + 48, &ts, 8);
-        check(write_bytes(tmp, sun_p, sizeof(sun_p)) == 0, "write truncated SUN_POIS");
-        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject truncated SUN_POIS");
+        SunPoisHdr sh;
+        memset(&sh, 0, sizeof(sh));
+        memcpy(sh.magic, "SUN_POIS", 8);
+        sh.version = 1u;
+        sh.n_terms = 500u;
+        sh.time_scale = 1.0;
+        memcpy(sun_p, &sh, sizeof(sh));
+        check(te_open_memory(sun_p, sizeof(sun_p), TE_LOAD_AUTO, &bad) < 0,
+              "reject truncated SUN_POIS");
         te_close(&bad);
     }
 
@@ -211,19 +220,20 @@ static void test_malformed_inputs(const char *valid_tep_path) {
         TeConstEntry c;
         memcpy(c.name, "ABCDEFGH", 8); /* intentionally no NUL byte */
         c.value = 42.0;
-        unsigned char sun_p[104];
+        unsigned char sun_p[sizeof(SunPoisHdr) + 3 * 2 * sizeof(double)];
         memset(sun_p, 0, sizeof(sun_p));
-        memcpy(sun_p, "SUN_POIS", 8);
-        uint32_t ver = 1u;
-        double ts = 1.0;
-        memcpy(sun_p + 8, &ver, 4);
-        memcpy(sun_p + 48, &ts, 8);
+        SunPoisHdr sh;
+        memset(&sh, 0, sizeof(sh));
+        memcpy(sh.magic, "SUN_POIS", 8);
+        sh.version = 1u;
+        sh.time_scale = 1.0;
+        memcpy(sun_p, &sh, sizeof(sh));
         memcpy(buf, &h, sizeof(h));
         memcpy(buf + sizeof(h), &t, sizeof(t));
         memcpy(buf + h.const_offset, &c, sizeof(c));
         memcpy(buf + t.byte_offset, sun_p, sizeof(sun_p));
-        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write non-NUL const name");
-        check(te_open(tmp, TE_LOAD_AUTO, &bad) == 0, "open bundle with 8-char const name");
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) == 0,
+              "open bundle with 8-char const name");
         if (bad.impl) {
             const TeConstEntry *ce = te_const_at(&bad, 0);
             check(ce != NULL && ce->name[7] == '\0' && strcmp(ce->name, "ABCDEFG") == 0,
@@ -245,15 +255,15 @@ static void test_malformed_inputs(const char *valid_tep_path) {
         h.n_constants = 0u;
         h.const_offset = 0u;
         TeTocEntry t = {0};
-        t.body_id = 10u;
-        t.format_kind = 1u; /* TE_FMT_CHEB_3D */
+        t.body_id = TE_BODY_SUN;
+        t.format_kind = TE_FMT_CHEB_3D;
         memcpy(t.payload_magic, "SUN_CHEB", 8);
         t.byte_offset = sizeof(TeContainerHeader) + sizeof(TeTocEntry);
         t.byte_size = 128u;
         memcpy(buf, &h, sizeof(h));
         memcpy(buf + sizeof(h), &t, sizeof(t));
-        check(write_bytes(tmp, buf, sizeof(buf)) == 0, "write mismatched bundle");
-        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject Chebyshev payload in TE441P bundle");
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) < 0,
+              "reject Chebyshev payload in TE441P bundle");
         te_close(&bad);
     }
 
@@ -275,12 +285,249 @@ static void test_malformed_inputs(const char *valid_tep_path) {
         memcpy(jpl_buf + 2688, &emrat, 8);
         memcpy(jpl_buf + 2696, ipt, sizeof(ipt));
         memcpy(jpl_buf + 2840, &denum, 4);
-        check(write_bytes(tmp, jpl_buf, sizeof(jpl_buf)) == 0, "write overflowing JPL header");
-        check(te_open(tmp, TE_LOAD_AUTO, &bad) < 0, "reject overflowing JPL ipt multiplication");
+        check(te_open_memory(jpl_buf, sizeof(jpl_buf), TE_LOAD_AUTO, &bad) < 0,
+              "reject overflowing JPL ipt multiplication");
         te_close(&bad);
     }
+}
 
-    remove(tmp);
+/* Hermetic in-memory tests exercising te_open_memory() across all formats
+ * (TE441P, SINGLE_POIS, SINGLE_CHEB 3D/2D, TE441C, and JPL_DE) in both
+ * TE_LOAD_MEMORY and TE_LOAD_STREAM modes, with zero external fixtures. */
+static void test_memory_and_synthetic_formats(const char *valid_tep_path, TeEph *tep_disk) {
+    TeEph e = {0};
+    unsigned char tiny[16] = {0};
+    check(te_open_memory(NULL, 100, TE_LOAD_AUTO, &e) < 0, "open_memory(NULL buf)");
+    check(te_open_memory(tiny, sizeof(tiny), TE_LOAD_AUTO, &e) < 0, "open_memory(too small)");
+    check(te_open_memory(tiny, sizeof(tiny), TE_LOAD_AUTO, NULL) < 0, "open_memory(NULL eph)");
+
+    /* 1. Full TE441p.bin loaded via te_open_memory(), safe after freeing input buffer */
+    size_t tep_len = 0;
+    unsigned char *tep_buf = read_entire_file(valid_tep_path, &tep_len);
+    check(tep_buf != NULL && tep_len > sizeof(TeContainerHeader), "read TE441p into RAM");
+    if (tep_buf) {
+        TeEph tep_mem = {0};
+        check(te_open_memory(tep_buf, tep_len, TE_LOAD_AUTO, &tep_mem) == 0,
+              "open TE441p via te_open_memory");
+        /* Extract standalone SUN_POIS slice before freeing tep_buf */
+        TeTocEntry toc[13];
+        memcpy(toc, tep_buf + sizeof(TeContainerHeader), sizeof(toc));
+        unsigned char *sun_slice = (unsigned char *)malloc((size_t)toc[10].byte_size);
+        if (sun_slice)
+            memcpy(sun_slice, tep_buf + toc[10].byte_offset, (size_t)toc[10].byte_size);
+        free(tep_buf); /* Poisson is copied into internal RAM; safe to free immediately */
+
+        check(tep_mem.info.kind == TE_FILE_TE441P && tep_mem.info.in_memory == 1,
+              "TE441p mem kind & in_memory");
+        check(te_const_count(&tep_mem) == 645u, "TE441p mem 645 constants");
+        for (int b = 0; b <= 15; ++b) {
+            if (b == TE_BODY_NUTATION || b == TE_BODY_LIBRATION) continue;
+            double p1[3], v1[3], p2[3], v2[3];
+            int r1 = te_eval_body(tep_disk, (TeBodyId)b, 2451545.0, p1, v1);
+            int r2 = te_eval_body(&tep_mem, (TeBodyId)b, 2451545.0, p2, v2);
+            check(r1 == 0 && r2 == 0 && memcmp(p1, p2, sizeof(p1)) == 0 &&
+                  memcmp(v1, v2, sizeof(v1)) == 0,
+                  "TE441p mem vs disk bit-exact parity");
+        }
+        te_close(&tep_mem);
+
+        /* 2. Standalone Poisson payload (TE_FILE_SINGLE_POIS) via te_open_memory */
+        if (sun_slice) {
+            TeEph sun_single = {0};
+            check(te_open_memory(sun_slice, (size_t)toc[10].byte_size, TE_LOAD_AUTO, &sun_single) == 0,
+                  "open standalone SUN_POIS via te_open_memory");
+            check(sun_single.info.kind == TE_FILE_SINGLE_POIS &&
+                  te_has_body(&sun_single, TE_BODY_SUN) &&
+                  !te_has_body(&sun_single, TE_BODY_MARS),
+                  "standalone SUN_POIS metadata");
+            double p1[3], v1[3], p2[3], v2[3];
+            check(te_eval_body(tep_disk, TE_BODY_SUN, 2451545.0, p1, v1) == 0 &&
+                  te_eval_body(&sun_single, TE_BODY_SUN, 2451545.0, p2, v2) == 0 &&
+                  memcmp(p1, p2, sizeof(p1)) == 0 && memcmp(v1, v2, sizeof(v1)) == 0,
+                  "standalone SUN_POIS bit-exact parity");
+            te_close(&sun_single);
+            free(sun_slice);
+        }
+    }
+
+    /* 3. Synthetic 3D Chebyshev (MARSCHEB) & 2D Chebyshev (NUT_CHEB) in RAM & STREAM */
+    unsigned char mars_cheb[sizeof(ChebPayloadHdr) + 2 * 3 * 4 * sizeof(double)];
+    {
+        memset(mars_cheb, 0, sizeof(mars_cheb));
+        ChebPayloadHdr mh;
+        memset(&mh, 0, sizeof(mh));
+        memcpy(mh.magic, "MARSCHEB", 8);
+        mh.version = 1u;
+        mh.n_blocks = 2u;
+        mh.n_coeff = 4u;
+        mh.t_start = 2451545.0;
+        mh.t_end = 2451565.0;
+        mh.block_days = 10.0;
+        memcpy(mars_cheb, &mh, sizeof(mh));
+        /* Block 0: [2451545, 2451555], Block 1: [2451555, 2451565]
+         * Axis a uses T0(x)=1, T1(x)=x, T2(x)=2x^2-1, T3(x)=4x^3-3x */
+        double c[2 * 3 * 4] = {
+            100.0, 10.0, 2.0, 0.5,   200.0, -5.0, 1.0, 0.25,   300.0, 3.0, -1.5, 0.1,
+            110.0, 12.0, 1.0, 0.2,   210.0, -4.0, 0.5, 0.15,   310.0, 2.0, -0.5, 0.05
+        };
+        memcpy(mars_cheb + sizeof(mh), c, sizeof(c));
+
+        const TeLoadMode modes[2] = { TE_LOAD_MEMORY, TE_LOAD_STREAM };
+        for (int m = 0; m < 2; ++m) {
+            TeEph ch = {0};
+            check(te_open_memory(mars_cheb, sizeof(mars_cheb), modes[m], &ch) == 0,
+                  "open synthetic MARSCHEB");
+            check(ch.info.kind == TE_FILE_SINGLE_CHEB &&
+                  ch.info.in_memory == (modes[m] == TE_LOAD_MEMORY ? 1 : 0),
+                  "synthetic MARSCHEB kind & mode");
+            /* At jed = 2451552.5 in block 0 -> x = 0.5:
+             * T0=1, T1=0.5, T2=-0.5, T3=-1.0 -> axis0 = 100 + 5 - 1 - 0.5 = 103.5 */
+            double p[3], v[3], pp[3], pm[3];
+            double jed = 2451552.5, dt = 1e-4;
+            check(te_eval_body(&ch, TE_BODY_MARS, jed, p, v) == 0, "eval synthetic MARSCHEB");
+            check(fabs(p[0] - 103.5) < 1e-12, "synthetic MARSCHEB exact T0..T3 value");
+            check(te_eval_body(&ch, TE_BODY_MARS, jed + dt, pp, NULL) == 0 &&
+                  te_eval_body(&ch, TE_BODY_MARS, jed - dt, pm, NULL) == 0,
+                  "eval synthetic MARSCHEB FD neighbors");
+            double fd[3];
+            for (int a = 0; a < 3; ++a) fd[a] = (pp[a] - pm[a]) / (2.0 * dt * SEC_PER_DAY);
+            check(vec3_dist(v, fd) < 1e-10, "synthetic MARSCHEB analytical vs FD velocity");
+            /* Also evaluate block 1 to exercise streaming cache miss */
+            check(te_eval_body(&ch, TE_BODY_MARS, 2451560.0, p, v) == 0 &&
+                  fabs(p[0] - (110.0 - 1.0)) < 1e-12,
+                  "synthetic MARSCHEB block 1 at x=0");
+            te_close(&ch);
+        }
+    }
+
+    unsigned char nut_cheb[sizeof(ChebPayloadHdr) + 1 * 2 * 3 * sizeof(double)];
+    {
+        memset(nut_cheb, 0, sizeof(nut_cheb));
+        ChebPayloadHdr nh;
+        memset(&nh, 0, sizeof(nh));
+        memcpy(nh.magic, "NUT_CHEB", 8);
+        nh.version = 1u;
+        nh.n_blocks = 1u;
+        nh.n_coeff = 3u;
+        nh.t_start = 2451545.0;
+        nh.t_end = 2451565.0;
+        nh.block_days = 20.0;
+        memcpy(nut_cheb, &nh, sizeof(nh));
+        double c[2 * 3] = { 0.001, 0.0002, 0.0001,  -0.002, 0.0003, -0.0001 };
+        memcpy(nut_cheb + sizeof(nh), c, sizeof(c));
+
+        TeEph nc = {0};
+        check(te_open_memory(nut_cheb, sizeof(nut_cheb), TE_LOAD_STREAM, &nc) == 0,
+              "open synthetic NUT_CHEB stream");
+        double nval[2], nrate[2];
+        /* At midpoint x = 0: T0=1, T1=0, T2=-1 -> dpsi = 0.0009, deps = -0.0019 */
+        check(te_eval_nutation(&nc, 2451555.0, nval, nrate) == 0 &&
+              fabs(nval[0] - 0.0009) < 1e-15 && fabs(nval[1] - (-0.0019)) < 1e-15,
+              "synthetic NUT_CHEB exact midpoint value");
+        te_close(&nc);
+    }
+
+    /* 4. Round-trip te_pack_bundle_memory() -> te_open_memory() for TE441C */
+    {
+        const TePackMemPayload items[2] = {
+            { TE_BODY_MARS,     mars_cheb, sizeof(mars_cheb) },
+            { TE_BODY_NUTATION, nut_cheb,  sizeof(nut_cheb)  }
+        };
+        const TeConstEntry c = { "AU", TE441_DE441_AU_KM };
+        unsigned char *bun = NULL;
+        size_t total = 0;
+        check(te_pack_bundle_memory(1, items, 2, 2451545.0, 2451565.0,
+                                    TE441_DE441_AU_KM, TE441_DE441_EMRAT,
+                                    &c, 1u, &bun, &total) == 0 && bun != NULL,
+              "te_pack_bundle_memory TE441C");
+        if (bun) {
+            const TeLoadMode modes[2] = { TE_LOAD_STREAM, TE_LOAD_MEMORY };
+            for (int m = 0; m < 2; ++m) {
+                TeEph bc = {0};
+                double p[3], nval[2], au_v = 0.0;
+                check(te_open_memory(bun, total, modes[m], &bc) == 0,
+                      "open packed TE441C bundle");
+                check(bc.info.kind == TE_FILE_TE441C &&
+                      bc.info.in_memory == (modes[m] == TE_LOAD_MEMORY ? 1 : 0) &&
+                      te_const_find(&bc, "AU", &au_v) == 0 && au_v == TE441_DE441_AU_KM,
+                      "packed TE441C metadata & constant");
+                check(te_eval_body(&bc, TE_BODY_MARS, 2451552.5, p, NULL) == 0 &&
+                      fabs(p[0] - 103.5) < 1e-12,
+                      "packed TE441C Mars eval");
+                check(te_eval_nutation(&bc, 2451555.0, nval, NULL) == 0 &&
+                      fabs(nval[0] - 0.0009) < 1e-15,
+                      "packed TE441C Nutation eval");
+                te_close(&bc);
+            }
+            free(bun);
+        }
+    }
+
+    /* 5. Minimal valid synthetic JPL DE binary file in memory (512-double records) */
+    {
+        const uint32_t rec_d = 512u;
+        const size_t rec_b = (size_t)rec_d * sizeof(double); /* 4096 bytes */
+        unsigned char *jpl = (unsigned char *)calloc(3, rec_b);
+        check(jpl != NULL, "alloc synthetic JPL DE");
+        if (jpl) {
+            memcpy(jpl, "JPL Planetary Ephemeris DE441", 29);
+            memcpy(jpl + 252 + 0 * 6, "AU    ", 6);
+            memcpy(jpl + 252 + 1 * 6, "EMRAT ", 6);
+            double ss[3] = { 2451545.0, 2451577.0, 32.0 };
+            int32_t ncon = 2, denum = 441;
+            double au = TE441_DE441_AU_KM, emrat = TE441_DE441_EMRAT;
+            int32_t ipt[12][3] = {0};
+            int32_t lpt[3] = { 23, 4, 1 }; /* Libration at 1-based double 23 */
+            ipt[0][0] = 3;   ipt[0][1] = 4; ipt[0][2] = 1; /* Mercury: 12 doubles */
+            ipt[11][0] = 15; ipt[11][1] = 4; ipt[11][2] = 1; /* Nutation: 8 doubles */
+            ipt[1][0] = 501; ipt[1][1] = 4; ipt[1][2] = 1; /* Venus: sets rec_doubles = 512 */
+            memcpy(jpl + 2652, ss, 24);
+            memcpy(jpl + 2676, &ncon, 4);
+            memcpy(jpl + 2680, &au, 8);
+            memcpy(jpl + 2688, &emrat, 8);
+            memcpy(jpl + 2696, ipt, sizeof(ipt));
+            memcpy(jpl + 2840, &denum, 4);
+            memcpy(jpl + 2844, lpt, sizeof(lpt));
+
+            /* Record 1: constant values */
+            double *rec1 = (double *)(jpl + rec_b);
+            rec1[0] = au;
+            rec1[1] = emrat;
+
+            /* Record 2: data block [2451545, 2451577] */
+            double *rec2 = (double *)(jpl + 2 * rec_b);
+            rec2[0] = 2451545.0;
+            rec2[1] = 2451577.0;
+            /* Mercury at idx 2: axis0 = 500 + 20*T1(x) */
+            rec2[2] = 500.0; rec2[3] = 20.0;
+            /* Nutation at idx 14: dpsi = 0.01, deps = -0.02 */
+            rec2[14] = 0.01; rec2[18] = -0.02;
+            /* Libration at idx 22: phi = 0.1, theta = 0.2, psi = 0.3 */
+            rec2[22] = 0.1; rec2[26] = 0.2; rec2[30] = 0.3;
+
+            TeEph j = {0};
+            double p[3], v[3], nv[2], lv[3], au_v = 0.0;
+            check(te_open_memory(jpl, 3 * rec_b, TE_LOAD_AUTO, &j) == 0,
+                  "open synthetic JPL DE via te_open_memory");
+            check(j.info.kind == TE_FILE_JPL_DE && j.info.jpl_denum == 441 &&
+                  te_const_find(&j, "AU", &au_v) == 0 && au_v == au,
+                  "synthetic JPL DE metadata & constants");
+            /* At midpoint jed = 2451561.0 (x = 0): pos[0] = 500, vel[0] = 20 * 2 / (32 * 86400) */
+            check(te_eval_body(&j, TE_BODY_MERCURY, 2451561.0, p, v) == 0 &&
+                  fabs(p[0] - 500.0) < 1e-12 &&
+                  fabs(v[0] - (20.0 * 2.0 / (32.0 * SEC_PER_DAY))) < 1e-15,
+                  "synthetic JPL DE Mercury pos & vel");
+            check(te_eval_nutation(&j, 2451561.0, nv, NULL) == 0 &&
+                  fabs(nv[0] - 0.01) < 1e-15 && fabs(nv[1] - (-0.02)) < 1e-15,
+                  "synthetic JPL DE Nutation");
+            check(te_eval_libration(&j, 2451561.0, lv, NULL) == 0 &&
+                  fabs(lv[0] - 0.1) < 1e-15 && fabs(lv[1] - 0.2) < 1e-15 &&
+                  fabs(lv[2] - 0.3) < 1e-15,
+                  "synthetic JPL DE Libration");
+            te_close(&j);
+            free(jpl);
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -437,7 +684,8 @@ int main(int argc, char **argv) {
             check(vec3_dist(ra, fd) * RAD_TO_ARCSEC < 1e-6, "libration analytical vs FD rate");
         }
     }
-    printf("Core CI suite (TE441p.bin + de441_constants + guards + FD checks): OK\n");
+    test_memory_and_synthetic_formats(p_tep, &tep);
+    printf("Core CI suite (TE441p.bin + te_open_memory + all synthetic formats + guards + FD checks): OK\n");
 
     /* ---- 5. Optional extended verification when DE441.eph and/or TE441c.bin exist locally ---- */
     int has_de  = file_exists(p_de);
@@ -519,27 +767,14 @@ int main(int argc, char **argv) {
 
         /* ---- 6. Optional standalone per-body .bin parity vs TE441c / TE441p ---- */
         {
-            static const struct { TeBodyId id; const char *cheb_rel; const char *pois_rel; } single_files[13] = {
-                { TE_BODY_MERCURY,   "data/Chebyshev/mercury.bin",   "data/Poisson/mercury_poisson.bin"   },
-                { TE_BODY_VENUS,     "data/Chebyshev/venus.bin",     "data/Poisson/venus_poisson.bin"     },
-                { TE_BODY_EMB,       "data/Chebyshev/emb.bin",       "data/Poisson/emb_poisson.bin"       },
-                { TE_BODY_MARS,      "data/Chebyshev/mars.bin",      "data/Poisson/mars_poisson.bin"      },
-                { TE_BODY_JUPITER,   "data/Chebyshev/jupiter.bin",   "data/Poisson/jupiter_poisson.bin"   },
-                { TE_BODY_SATURN,    "data/Chebyshev/saturn.bin",    "data/Poisson/saturn_poisson.bin"    },
-                { TE_BODY_URANUS,    "data/Chebyshev/uranus.bin",    "data/Poisson/uranus_poisson.bin"    },
-                { TE_BODY_NEPTUNE,   "data/Chebyshev/neptune.bin",   "data/Poisson/neptune_poisson.bin"   },
-                { TE_BODY_PLUTO,     "data/Chebyshev/pluto.bin",     "data/Poisson/pluto_poisson.bin"     },
-                { TE_BODY_MOON_GEO,  "data/Chebyshev/moon.bin",      "data/Poisson/moon_poisson.bin"      },
-                { TE_BODY_SUN,       "data/Chebyshev/sun.bin",       "data/Poisson/sun_poisson.bin"       },
-                { TE_BODY_NUTATION,  "data/Chebyshev/nutation.bin",  "data/Poisson/nutation_poisson.bin"  },
-                { TE_BODY_LIBRATION, "data/Chebyshev/libration.bin", "data/Poisson/libration_poisson.bin" }
-            };
             int checked_single = 0;
-            for (int i = 0; i < 13; ++i) {
+            for (int i = 0; i < TE_N_SLOTS; ++i) {
+                TeBodyId id = (TeBodyId)i;
+                const TeCatalogEntry *ce_c = te_catalog_for_body(id, 1);
+                const TeCatalogEntry *ce_p = te_catalog_for_body(id, 0);
                 char pc[512], pp[512];
-                join_path(pc, sizeof(pc), root, single_files[i].cheb_rel);
-                join_path(pp, sizeof(pp), root, single_files[i].pois_rel);
-                TeBodyId id = single_files[i].id;
+                snprintf(pc, sizeof(pc), "%s/data/%s", root, ce_c->rel_path);
+                snprintf(pp, sizeof(pp), "%s/data/%s", root, ce_p->rel_path);
                 if (file_exists(pc)) {
                     TeEph sc = {0};
                     check(te_open(pc, TE_LOAD_STREAM, &sc) == 0 && sc.info.kind == TE_FILE_SINGLE_CHEB,
