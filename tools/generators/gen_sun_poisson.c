@@ -62,112 +62,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gen_math.h"
 #include "gen_mkdir.h"
+#include "te441.h"
+#include "te441_format.h"
 
 #ifndef M_PI
   #define M_PI 3.14159265358979323846264338327950288
 #endif
 
-#define REC_DOUBLES     1018
-#define REC_BYTES       (REC_DOUBLES * (int64_t)sizeof(double))
-#define DE_SUN_INDEX    10
 #define SEC_PER_DAY     86400.0
 #define JULIAN_YEAR     365.25
 #define N_FFT           131072 /* 2^17: dt ~ 83.6 d, Nyquist ~ 167.2 d */
 #define DEFAULT_N_TERMS 64
 #define VERIFY_EPOCHS   50000
-
-typedef struct {
-    char     magic[8];     /* "SUN_POIS" */
-    uint32_t version;      /* 1 */
-    uint32_t n_terms;      /* Harmonics per axis */
-    uint32_t reserved;     /* 0 */
-    uint32_t reserved2;    /* Explicit 8-byte alignment padding (0) */
-    double   t_start;      /* Start JED (TDB) */
-    double   t_end;        /* End JED (TDB) */
-    double   t_ref;        /* Reference epoch JED (TDB) */
-    double   time_scale;   /* Seconds per tau unit (86400.0 for days) */
-} SunPoissonHeader;
-
-_Static_assert(sizeof(SunPoissonHeader) == 56, "SunPoissonHeader must be 56 bytes");
-
-/* Portable 64-bit file seek required for multi-GB JPL DE441.eph. */
-static int seek64(FILE *fp, int64_t offset, int origin) {
-#if defined(_WIN32)
-    return _fseeki64(fp, offset, origin);
-#else
-    return fseeko(fp, (off_t)offset, origin);
-#endif
-}
-
-/* Evaluate one body or series from an already-loaded 32-day JPL DE441 record. */
-static void eval_de441_sun(const double *rec, const int32_t ipt[3],
-                           double granule, double jed,
-                           double pos[3], double vel[3]) {
-    int offset = ipt[0] - 1;
-    int ncoeff = ipt[1];
-    int nsub   = ipt[2];
-
-    double dt      = jed - rec[0];
-    double sub_len = granule / (double)nsub;
-    int    sub_idx = (int)floor(dt / sub_len);
-    if (sub_idx < 0) sub_idx = 0;
-    if (sub_idx >= nsub) sub_idx = nsub - 1;
-
-    double x         = (2.0 * (dt - sub_idx * sub_len) / sub_len) - 1.0;
-    double vel_scale = 2.0 / (sub_len * SEC_PER_DAY);
-    double two_x     = 2.0 * x;
-    int    base      = offset + sub_idx * 3 * ncoeff;
-
-    for (int axis = 0; axis < 3; ++axis) {
-        const double *c = &rec[base + axis * ncoeff];
-        double t0 = 1.0, t1 = x;
-        double d0 = 0.0, d1 = 1.0;
-        double p  = c[0] * t0 + ((ncoeff > 1) ? (c[1] * t1) : 0.0);
-        double v  = (ncoeff > 1) ? (c[1] * d1) : 0.0;
-        for (int k = 2; k < ncoeff; ++k) {
-            double tk = two_x * t1 - t0;
-            double dk = 2.0 * t1 + two_x * d1 - d0;
-            p += c[k] * tk;
-            v += c[k] * dk;
-            t0 = t1; t1 = tk;
-            d0 = d1; d1 = dk;
-        }
-        pos[axis] = p;
-        if (vel) vel[axis] = v * vel_scale;
-    }
-}
-
-/* In-place Cooley-Tukey radix-2 FFT for empirical residual spectral analysis. */
-static void fft_radix2(int n, double *re, double *im) {
-    for (int i = 1, j = 0; i < n; ++i) {
-        int bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-            double tr = re[i]; re[i] = re[j]; re[j] = tr;
-            double ti = im[i]; im[i] = im[j]; im[j] = ti;
-        }
-    }
-    for (int len = 2; len <= n; len <<= 1) {
-        double ang = -2.0 * M_PI / (double)len;
-        double wlen_r = cos(ang), wlen_i = sin(ang);
-        for (int i = 0; i < n; i += len) {
-            double wr = 1.0, wi = 0.0;
-            int half = len >> 1;
-            for (int j = 0; j < half; ++j) {
-                int u = i + j, v = u + half;
-                double vr = re[v] * wr - im[v] * wi;
-                double vi = re[v] * wi + im[v] * wr;
-                re[v] = re[u] - vr; im[v] = im[u] - vi;
-                re[u] += vr;        im[u] += vi;
-                double nwr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = nwr;
-            }
-        }
-    }
-}
 
 /* Hann-windowed Fourier power at arbitrary frequency w (rad/day) */
 static double hann_power(int n, double t0, double dt, const double *w_res, double w) {
@@ -409,7 +317,7 @@ static void extract_axis_model(int n, const double *tau, const double *y,
             re[i]    = w_res[i];
             im[i]    = 0.0;
         }
-        fft_radix2(n, re, im);
+        gm_fft_radix2(n, re, im);
 
         int best_bin = bin_min;
         double best_p = -1.0;
@@ -494,26 +402,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    FILE *fp = fopen(eph_path, "rb");
-    if (!fp) {
-        perror("Failed to open DE441 ephemeris");
+    TeEph eph = {0};
+    if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
+        fprintf(stderr, "Failed to open %s via te441\n", eph_path);
         return 1;
     }
-
-    double ss[3];
-    int32_t ipt[12][3];
-    if (seek64(fp, 2652, SEEK_SET) != 0 ||
-        fread(ss, sizeof(double), 3, fp) != 3 ||
-        seek64(fp, 20, SEEK_CUR) != 0 ||
-        fread(ipt, sizeof(int32_t), 36, fp) != 36) {
-        fprintf(stderr, "Failed to read DE441 header\n");
-        fclose(fp);
-        return 1;
-    }
-
-    int64_t max_rec    = (int64_t)llround((ss[1] - ss[0]) / ss[2]) - 1;
-    int64_t cached_idx = -1;
-    double  rec[REC_DOUBLES];
 
     double *tau  = (double *)malloc((size_t)N_FFT * sizeof(double));
     double *hann = (double *)malloc((size_t)N_FFT * sizeof(double));
@@ -522,8 +415,8 @@ int main(int argc, char **argv) {
         xyz[a] = (double *)malloc((size_t)N_FFT * sizeof(double));
     }
 
-    double t_start = ss[0];
-    double t_end   = ss[1];
+    double t_start = eph.info.t_start;
+    double t_end   = eph.info.t_end;
     double t_ref   = 2451545.0; /* J2000.0 */
     double dt      = (t_end - t_start) / (double)(N_FFT - 1);
 
@@ -535,22 +428,12 @@ int main(int argc, char **argv) {
         tau[i]  = jed - t_ref;
         hann[i] = 0.5 * (1.0 - cos(2.0 * M_PI * (double)i / (double)(N_FFT - 1)));
 
-        int64_t rec_idx = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (rec_idx < 0) rec_idx = 0;
-        if (rec_idx > max_rec) rec_idx = max_rec;
-
-        if (rec_idx != cached_idx) {
-            if (seek64(fp, (2 + rec_idx) * REC_BYTES, SEEK_SET) != 0 ||
-                fread(rec, sizeof(double), REC_DOUBLES, fp) != REC_DOUBLES) {
-                fprintf(stderr, "DE441 read error at sample %d\n", i);
-                fclose(fp);
-                return 1;
-            }
-            cached_idx = rec_idx;
-        }
-
         double pos[3];
-        eval_de441_sun(rec, ipt[DE_SUN_INDEX], ss[2], jed, pos, NULL);
+        if (te_eval_body(&eph, TE_BODY_SUN, jed, pos, NULL) != 0) {
+            fprintf(stderr, "DE441 read error at sample %d\n", i);
+            te_close(&eph);
+            return 1;
+        }
         xyz[0][i] = pos[0];
         xyz[1][i] = pos[1];
         xyz[2][i] = pos[2];
@@ -588,107 +471,55 @@ int main(int argc, char **argv) {
     FILE *out = fopen(out_path, "wb");
     if (!out) {
         perror("Failed to open output binary");
-        fclose(fp);
+        te_close(&eph);
         return 1;
     }
 
-    SunPoissonHeader hdr;
+    SunPoisHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, "SUN_POIS", 8);
     hdr.version    = 1u;
     hdr.n_terms    = (uint32_t)n_terms;
-    hdr.reserved   = 0u;
-    hdr.reserved2  = 0u;
     hdr.t_start    = t_start;
     hdr.t_end      = t_end;
     hdr.t_ref      = t_ref;
     hdr.time_scale = SEC_PER_DAY;
-    fwrite(&hdr, sizeof(hdr), 1, out);
+    int wok = (fwrite(&hdr, sizeof(hdr), 1, out) == 1);
 
-    for (int a = 0; a < 3; ++a) {
+    for (int a = 0; a < 3 && wok; ++a) {
         double meta[2] = { all_c0[a], all_c1[a] };
-        fwrite(meta, sizeof(double), 2, out);
-        fwrite(all_omega[a], sizeof(double), (size_t)n_terms, out);
-        fwrite(all_ak[a], sizeof(double), (size_t)n_terms, out);
-        fwrite(all_bk[a], sizeof(double), (size_t)n_terms, out);
+        wok = (fwrite(meta, sizeof(double), 2, out) == 2 &&
+               fwrite(all_omega[a], sizeof(double), (size_t)n_terms, out) == (size_t)n_terms &&
+               fwrite(all_ak[a], sizeof(double), (size_t)n_terms, out) == (size_t)n_terms &&
+               fwrite(all_bk[a], sizeof(double), (size_t)n_terms, out) == (size_t)n_terms);
     }
-    fclose(out);
+    if (fclose(out) != 0) wok = 0;
+    if (!wok) {
+        fprintf(stderr, "ERROR: write failed for %s\n", out_path);
+        te_close(&eph);
+        return 1;
+    }
 
-    size_t file_bytes = sizeof(SunPoissonHeader) +
+    size_t file_bytes = sizeof(SunPoisHdr) +
                         3u * (2u + 3u * (size_t)n_terms) * sizeof(double);
     printf("Wrote %s (%zu bytes, %.2f KB)\n",
            out_path, file_bytes, (double)file_bytes / 1024.0);
 
-    /* Independent off-grid verification across VERIFY_EPOCHS evenly spaced epochs */
-    double sq_axis[3] = { 0.0, 0.0, 0.0 };
-    double mx_axis[3] = { 0.0, 0.0, 0.0 };
-    double sq_pos3 = 0.0, mx_pos3 = 0.0;
-    double sq_vel3 = 0.0, mx_vel3 = 0.0;
-    double worst_jed = t_start;
-    cached_idx = -1;
-
-    for (int i = 0; i < VERIFY_EPOCHS; ++i) {
-        double frac = (double)i / (double)(VERIFY_EPOCHS - 1);
-        double jed  = t_start + frac * (t_end - t_start);
-        double t    = jed - t_ref;
-
-        int64_t rec_idx = (int64_t)floor((jed - ss[0]) / ss[2]);
-        if (rec_idx < 0) rec_idx = 0;
-        if (rec_idx > max_rec) rec_idx = max_rec;
-        if (rec_idx != cached_idx) {
-            if (seek64(fp, (2 + rec_idx) * REC_BYTES, SEEK_SET) != 0 ||
-                fread(rec, sizeof(double), REC_DOUBLES, fp) != REC_DOUBLES) {
-                fprintf(stderr, "DE441 verification read error at %d\n", i);
-                fclose(fp);
-                return 1;
-            }
-            cached_idx = rec_idx;
-        }
-
-        double ref_p[3], ref_v[3];
-        eval_de441_sun(rec, ipt[DE_SUN_INDEX], ss[2], jed, ref_p, ref_v);
-
-        double dp2 = 0.0, dv2 = 0.0;
-        for (int a = 0; a < 3; ++a) {
-            double p = all_c0[a] + all_c1[a] * t;
-            double v = all_c1[a];
-            for (int k = 0; k < n_terms; ++k) {
-                double w  = all_omega[a][k];
-                double ph = w * t;
-                double c  = cos(ph);
-                double s  = sin(ph);
-                double ak = all_ak[a][k];
-                double bk = all_bk[a][k];
-                p += ak * c + bk * s;
-                v += w * (-ak * s + bk * c);
-            }
-            v /= SEC_PER_DAY;
-            double ep = fabs(p - ref_p[a]);
-            double ev = fabs(v - ref_v[a]);
-            sq_axis[a] += ep * ep;
-            if (ep > mx_axis[a]) mx_axis[a] = ep;
-            dp2 += ep * ep;
-            dv2 += ev * ev;
-        }
-        sq_pos3 += dp2;
-        sq_vel3 += dv2;
-        double dp = sqrt(dp2);
-        double dv = sqrt(dv2);
-        if (dp > mx_pos3) { mx_pos3 = dp; worst_jed = jed; }
-        if (dv > mx_vel3) mx_vel3 = dv;
+    double rms_km = 0, max_km = 0, rms_as = 0, max_as = 0, rms_v = 0, max_v = 0, wj = 0;
+    if (gm_verify_body_vs_eph(&eph, out_path, TE_BODY_SUN, VERIFY_EPOCHS,
+                              &rms_km, &max_km, &rms_as, &max_as,
+                              &rms_v, &max_v, &wj) != 0) {
+        fprintf(stderr, "ERROR: verification failed for %s\n", out_path);
+        te_close(&eph);
+        return 1;
     }
+    te_close(&eph);
 
-    fclose(fp);
-
-    printf("\nOff-grid verification (%d epochs vs %s):\n", VERIFY_EPOCHS, eph_path);
-    for (int a = 0; a < 3; ++a) {
-        printf("  Axis %c         : RMS = %8.1f km | Max = %8.1f km\n",
-               axis_names[a], sqrt(sq_axis[a] / VERIFY_EPOCHS), mx_axis[a]);
-    }
+    printf("\nOff-grid verification (%d epochs vs %s via te441):\n", VERIFY_EPOCHS, eph_path);
     printf("  3D Position    : RMS = %8.1f km | Max = %8.1f km (at JED %.2f)\n",
-           sqrt(sq_pos3 / VERIFY_EPOCHS), mx_pos3, worst_jed);
+           rms_km, max_km, wj);
     printf("  3D Velocity    : RMS = %.3e km/s | Max = %.3e km/s\n",
-           sqrt(sq_vel3 / VERIFY_EPOCHS), mx_vel3);
+           rms_v, max_v);
 
     for (int a = 0; a < 3; ++a) {
         free(xyz[a]);

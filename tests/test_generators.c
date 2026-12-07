@@ -15,12 +15,14 @@
  */
 
 #include "cheb_builder.h"
+#include "gen_math.h"
 #include "te441.h"
 #include "te441_format.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846264338327950288
@@ -127,12 +129,97 @@ static void test_cheb_builder_analytic(void) {
   }
 }
 
+static void test_gen_math_in_process(void) {
+  /* 1. Cholesky factorization & solve on a known 3x3 SPD system */
+  {
+    double A[9] = {4.0, 2.0, 2.0, 2.0, 10.0, 5.0, 2.0, 5.0, 14.0};
+    double b[3] = {14.0, 37.0, 54.0}; /* exact x = {1, 2, 3} */
+    double x[3] = {0};
+    check(gm_cholesky_factor(3, A) == 0, "gm_cholesky_factor SPD");
+    gm_cholesky_solve(3, A, b, x);
+    check(fabs(x[0] - 1.0) < 1e-12 && fabs(x[1] - 2.0) < 1e-12 &&
+              fabs(x[2] - 3.0) < 1e-12,
+          "gm_cholesky_solve exact solution");
+    double bad[4] = {1.0, 2.0, 2.0, 1.0}; /* indefinite */
+    check(gm_cholesky_factor(2, bad) < 0, "gm_cholesky_factor rejects non-SPD");
+  }
+
+  /* 2. FFT + NAFF frequency recovery on a synthetic two-tone signal */
+  {
+    const int N = 2048;
+    const double f1 = 1.2345, f2 = 3.789;
+    double *t = (double *)malloc((size_t)N * sizeof(double));
+    double *y = (double *)malloc((size_t)N * sizeof(double));
+    for (int i = 0; i < N; ++i) {
+      t[i] = -50.0 + 100.0 * ((double)i / (double)(N - 1));
+      y[i] = 5.0 * cos(GM_TWO_PI * f1 * t[i] + 0.3) +
+             2.0 * sin(GM_TWO_PI * f2 * t[i] - 0.7);
+    }
+    GmFreqBasis fb;
+    check(gm_freq_basis_init(&fb, 16, 0.05, 8.0, 0.02, 0.001) == 0,
+          "gm_freq_basis_init");
+    gm_add_residual_naff_freqs(&fb, N, t, y, 2, 0u, 2048);
+    check(fb.count == 2, "NAFF finds 2 tones");
+    if (fb.count == 2) {
+      double e1 = fmin(fabs(fb.list[0].freq_cy_yr - f1),
+                       fabs(fb.list[1].freq_cy_yr - f1));
+      double e2 = fmin(fabs(fb.list[0].freq_cy_yr - f2),
+                       fabs(fb.list[1].freq_cy_yr - f2));
+      check(e1 < 1e-4 && e2 < 1e-4, "NAFF refines frequencies to < 1e-4 cy/yr");
+    }
+    gm_freq_basis_free(&fb);
+    free(t);
+    free(y);
+  }
+
+  /* 3. Cartesian -> equinoctial -> OuterPoisHdr -> te_open_memory round-trip */
+  {
+    /* Inclined, eccentric ICRF state around SSB */
+    double pos[3] = {1.2 * GM_AU_KM, 0.4 * GM_AU_KM, 0.15 * GM_AU_KM};
+    double vel[3] = {-8.5, 24.0, 3.2};
+    double a_au, lam_rad, k, h, q, p;
+    gm_state_to_equinoctial(pos, vel, GM_MU_SSB, &a_au, &lam_rad, &k, &h, &q,
+                            &p);
+
+    /* Pack constant equinoctial elements into a 0-freq OuterPoisHdr and decode via te441 */
+    unsigned char buf[sizeof(OuterPoisHdr) + 6 * sizeof(double)];
+    memset(buf, 0, sizeof(buf));
+    OuterPoisHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "JUPTPOIS", 8);
+    hdr.version = 1u;
+    hdr.poly_deg = 0u;
+    hdr.n_freqs = 0u;
+    hdr.n_cols = 1u;
+    hdr.t_start = 2451545.0;
+    hdr.t_end = 2451546.0;
+    hdr.t_mid = 2451545.5;
+    hdr.t_half_yr = 1.0;
+    double elems[6] = {a_au, lam_rad * GM_RAD_TO_DEG, k, h, q, p};
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(hdr), elems, sizeof(elems));
+
+    TeEph eph = {0};
+    double out_pos[3] = {0};
+    check(te_open_memory(buf, sizeof(buf), TE_LOAD_MEMORY, &eph) == 0,
+          "open equinoctial round-trip via te_open_memory");
+    check(te_eval_body(&eph, TE_BODY_JUPITER, 2451545.5, out_pos, NULL) == 0,
+          "eval equinoctial round-trip");
+    double err_km = sqrt((out_pos[0] - pos[0]) * (out_pos[0] - pos[0]) +
+                         (out_pos[1] - pos[1]) * (out_pos[1] - pos[1]) +
+                         (out_pos[2] - pos[2]) * (out_pos[2] - pos[2]));
+    check(err_km < 1e-6, "Cartesian -> equinoctial -> te441 round-trip < 1 mm");
+    te_close(&eph);
+  }
+}
+
 int main(void) {
   test_cheb_builder_analytic();
+  test_gen_math_in_process();
   if (fail_count > 0) {
     fprintf(stderr, "FAILED: %d check(s) failed.\n", fail_count);
     return 1;
   }
-  printf("Generator in-process test suite (cheb_builder): ALL TESTS PASSED.\n");
+  printf("Generator in-process test suite (cheb_builder + gen_math): ALL TESTS PASSED.\n");
   return 0;
 }
