@@ -36,6 +36,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release tag
         id: meta
@@ -109,6 +111,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release tag
         id: meta
@@ -158,6 +162,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release tag
         id: meta
@@ -181,6 +187,36 @@ jobs:
           (cd release-assets && sha256sum te441-* > SDK_SHA256SUMS.txt)
           cat release-assets/SDK_SHA256SUMS.txt
 
+      - name: Assemble release notes
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          cp .github/RELEASE_TEMPLATE.md release-notes.md
+
+          SECTION=$(awk -v ver="$VER" '
+            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md)
+
+          if [ -n "$SECTION" ]; then
+            {
+              echo ""
+              echo "---"
+              echo ""
+              echo "## What's Changed in ${TAG}"
+              echo ""
+              printf '%s\n' "$SECTION"
+            } >> release-notes.md
+          fi
+
+          PREV_TAG=$(git tag --sort=-v:refname 'v*' | awk -v cur="$TAG" 'found { print; exit } $0 == cur { found=1 }')
+          if [ -n "$PREV_TAG" ]; then
+            echo "" >> release-notes.md
+            echo "**Full Changelog:** https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${TAG}" >> release-notes.md
+          fi
+
       - name: Create or update Draft GitHub Release
         shell: bash
         env:
@@ -189,10 +225,10 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --notes-file .github/RELEASE_TEMPLATE.md
+            gh release edit "$TAG" --notes-file release-notes.md
           else
             gh release create "$TAG" release-assets/* \
               --draft \
               --title "TE441 ${TAG}" \
-              --notes-file .github/RELEASE_TEMPLATE.md
+              --notes-file release-notes.md
           fi

@@ -4,7 +4,7 @@ All notable changes to TE441 are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-07
 
 ### Added
 - **In-Memory Ephemeris Loading (`te_open_memory`):** Added `te_open_memory()` to `include/te441.h`, backed by an internal byte-source seam (`FILE*` streaming and memory-buffer adapters) in `src/te441.c` for zero-filesystem loading of `TE441p.bin`, `TE441c.bin`, standalone `.bin` payloads, and JPL DE binary files.
