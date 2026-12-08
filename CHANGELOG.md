@@ -8,9 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **In-Memory Ephemeris Loading (`te_open_memory`):** Added `te_open_memory()` to `include/te441.h`, backed by an internal byte-source seam (`FILE*` streaming and memory-buffer adapters) in `src/te441.c` for zero-filesystem loading of `TE441p.bin`, `TE441c.bin`, standalone `.bin` payloads, and JPL DE binary files.
+- **Named Status Codes (`TeStatus`, `te_status_name`):** Added the `TeStatus` enum (`TE_OK`, `TE_ERR_INVALID`, `TE_ERR_FORMAT`, `TE_ERR_NOMEM`, `TE_ERR_IO`) and `te_status_name()` diagnostic helper to `include/te441.h`, keeping all `int` return signatures 100% v1.x-compatible.
 - **Single-Source Wire Format & Packer Module (`src/te441_format.h`, `src/te441_format.c`):** Centralized all on-disk payload structs, `TeFormatKind`, the 26-entry body catalog, and both in-memory and streaming bundle packers.
 - **Hermetic CI Test Coverage:** Expanded `tests/test_te441.c` to exercise all formats (Chebyshev 3D/2D, standalone Poisson, `TE441c`/`TE441p` bundles, and synthetic JPL DE) in memory without temp files or multi-GB fixtures, and added `tests/test_generators.c` (`te441_generators` CTest target) covering `cheb_builder` and `gen_math` in-process.
 - **Domain Glossary:** Added `GLOSSARY.md` defining core TE441 domain terminology.
+
+### Fixed
+- **End-to-End Error-Handling Hardening:** Fixed integer overflow and 32-bit truncation hazards in `te_pack_bundle_memory()` and `load_native_slot()`, zero-sized TOC bounds bypass, float-to-int clamping UB in Chebyshev/JPL evaluators, NaN eccentricity bypass in equinoctial Poisson, `te_eval_relative()` unmounted `target == center` check, container-span enforcement in `te_eval_nutation()`/`te_eval_libration()`, `examples/demo.c` JED parsing and comparison error reporting, and comprehensive allocation/I/O/solver/cleanup checks across all generators and `gen_math`.
 
 ### Changed
 - **Consolidated Chebyshev & Poisson Generators (`tools/generators/`):**
