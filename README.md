@@ -143,10 +143,15 @@ If you want to rebuild `data/TE441c.bin`, `data/TE441p.bin`, or any individual p
 
         double pos_km[3], vel_kms[3];
         /* Geocentric Mars at J2000.0 (pass NULL for vel_kms if only position is needed) */
-        if (te_eval_relative(&eph, TE_BODY_MARS, TE_BODY_EARTH_SSB, 2451545.0, pos_km, vel_kms) == 0) {
-            printf("Mars (geo) pos: %.3f, %.3f, %.3f km\n", pos_km[0], pos_km[1], pos_km[2]);
-            printf("Mars (geo) vel: %.6f, %.6f, %.6f km/s\n", vel_kms[0], vel_kms[1], vel_kms[2]);
+        int rc = te_eval_relative(&eph, TE_BODY_MARS, TE_BODY_EARTH_SSB, 2451545.0, pos_km, vel_kms);
+        if (rc != 0) {
+            fprintf(stderr, "Failed to evaluate ephemeris (rc=%d)\n", rc);
+            te_close(&eph);
+            return 1;
         }
+
+        printf("Mars (geo) pos: %.3f, %.3f, %.3f km\n", pos_km[0], pos_km[1], pos_km[2]);
+        printf("Mars (geo) vel: %.6f, %.6f, %.6f km/s\n", vel_kms[0], vel_kms[1], vel_kms[2]);
 
         te_close(&eph);
         return 0;

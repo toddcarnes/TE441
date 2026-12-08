@@ -46,8 +46,10 @@
 
 #define RAD_TO_ARCSEC 206264.806247096355
 
-/* Print file metadata and evaluate every mounted target (0..14) at `jed`. */
-static void print_summary(TeEph *eph, const char *label, double jed) {
+/* Print file metadata and evaluate every mounted target (0..14) at `jed`.
+ * Returns 0 if every mounted target evaluated cleanly, or 1 if any failed. */
+static int print_summary(TeEph *eph, const char *label, double jed) {
+    int had_error = 0;
     printf("=== %s [%s, %s] ===\n",
            label, te_file_kind_name(eph->info.kind),
            eph->info.in_memory ? "RAM" : "STREAM");
@@ -60,24 +62,37 @@ static void print_summary(TeEph *eph, const char *label, double jed) {
         if (!te_has_body(eph, id)) continue;
         if (id == TE_BODY_NUTATION) {
             double nut[2], rate[2];
-            if (te_eval_nutation(eph, jed, nut, rate) == 0) {
+            int rc = te_eval_nutation(eph, jed, nut, rate);
+            if (rc == 0) {
                 printf("  %-14s: dpsi=%+.6f\"  deps=%+.6f\"\n",
                        te_body_name(id), nut[0] * RAD_TO_ARCSEC, nut[1] * RAD_TO_ARCSEC);
+            } else {
+                fprintf(stderr, "  %-14s: (eval failed, rc=%d)\n", te_body_name(id), rc);
+                had_error = 1;
             }
         } else if (id == TE_BODY_LIBRATION) {
             double eul[3], rate[3];
-            if (te_eval_libration(eph, jed, eul, rate) == 0) {
+            int rc = te_eval_libration(eph, jed, eul, rate);
+            if (rc == 0) {
                 printf("  %-14s: phi=%+.8f  theta=%+.8f  psi=%+.6f rad\n",
                        te_body_name(id), eul[0], eul[1], eul[2]);
+            } else {
+                fprintf(stderr, "  %-14s: (eval failed, rc=%d)\n", te_body_name(id), rc);
+                had_error = 1;
             }
         } else {
             double p[3], v[3];
-            if (te_eval_body(eph, id, jed, p, v) == 0) {
+            int rc = te_eval_body(eph, id, jed, p, v);
+            if (rc == 0) {
                 printf("  %-14s: pos=(%15.3f, %15.3f, %15.3f) km\n",
                        te_body_name(id), p[0], p[1], p[2]);
+            } else {
+                fprintf(stderr, "  %-14s: (eval failed, rc=%d)\n", te_body_name(id), rc);
+                had_error = 1;
             }
         }
     }
+    return had_error;
 }
 
 int main(int argc, char **argv) {
@@ -96,7 +111,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Failed to open %s\n", path1);
         return 1;
     }
-    print_summary(&e1, path1, jed);
+    int exit_code = print_summary(&e1, path1, jed);
 
     /* Optional side-by-side comparison against a second ephemeris (e.g. DE441.eph) */
     if (path2) {
@@ -143,5 +158,5 @@ int main(int argc, char **argv) {
     }
 
     te_close(&e1);
-    return 0;
+    return exit_code;
 }
