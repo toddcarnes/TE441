@@ -211,7 +211,7 @@ jobs:
             } >> release-notes.md
           fi
 
-          PREV_TAG=$(git tag --sort=-v:refname 'v*' | awk -v cur="$TAG" 'found { print; exit } $0 == cur { found=1 }')
+          PREV_TAG=$(git tag --list --sort=-v:refname 'v*' | awk -v cur="$TAG" 'found { print; exit } $0 == cur { found=1 }')
           if [ -n "$PREV_TAG" ]; then
             echo "" >> release-notes.md
             echo "**Full Changelog:** https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${TAG}" >> release-notes.md
