@@ -16,6 +16,7 @@
 
 #include "cheb_builder.h"
 #include "gen_math.h"
+#include "gen_mkdir.h"
 #include "te441.h"
 #include "te441_format.h"
 
@@ -158,7 +159,8 @@ static void test_gen_math_in_process(void) {
     GmFreqBasis fb;
     check(gm_freq_basis_init(&fb, 16, 0.05, 8.0, 0.02, 0.001) == 0,
           "gm_freq_basis_init");
-    gm_add_residual_naff_freqs(&fb, N, t, y, 2, 0u, 2048);
+    check(gm_add_residual_naff_freqs(&fb, N, t, y, 2, 0u, 2048) == 0,
+          "gm_add_residual_naff_freqs succeeds");
     check(fb.count == 2, "NAFF finds 2 tones");
     if (fb.count == 2) {
       double e1 = fmin(fabs(fb.list[0].freq_cy_yr - f1),
@@ -178,8 +180,9 @@ static void test_gen_math_in_process(void) {
     double pos[3] = {1.2 * GM_AU_KM, 0.4 * GM_AU_KM, 0.15 * GM_AU_KM};
     double vel[3] = {-8.5, 24.0, 3.2};
     double a_au, lam_rad, k, h, q, p;
-    gm_state_to_equinoctial(pos, vel, GM_MU_SSB, &a_au, &lam_rad, &k, &h, &q,
-                            &p);
+    check(gm_state_to_equinoctial(pos, vel, GM_MU_SSB, &a_au, &lam_rad, &k, &h,
+                                  &q, &p) == 0,
+          "gm_state_to_equinoctial valid state");
 
     /* Pack constant equinoctial elements into a 0-freq OuterPoisHdr and decode via te441 */
     unsigned char buf[sizeof(OuterPoisHdr) + 6 * sizeof(double)];
@@ -210,6 +213,49 @@ static void test_gen_math_in_process(void) {
                          (out_pos[2] - pos[2]) * (out_pos[2] - pos[2]));
     check(err_km < 1e-6, "Cartesian -> equinoctial -> te441 round-trip < 1 mm");
     te_close(&eph);
+  }
+
+  /* 4. Error-path guards for gen_math and gen_mkdir */
+  {
+    double zero[3] = {0.0, 0.0, 0.0};
+    double pos[3] = {GM_AU_KM, 0.0, 0.0};
+    double a, lam, k, h, q, p;
+    check(gm_state_to_equinoctial(zero, pos, GM_MU_SSB, &a, &lam, &k, &h, &q,
+                                  &p) < 0,
+          "gm_state_to_equinoctial rejects zero radius");
+    check(gm_state_to_equinoctial(pos, zero, GM_MU_SSB, &a, &lam, &k, &h, &q,
+                                  &p) < 0,
+          "gm_state_to_equinoctial rejects zero angular momentum");
+
+    double re[6] = {0}, im[6] = {0};
+    check(gm_fft_radix2(6, re, im) < 0, "gm_fft_radix2 rejects non-power-of-2");
+    check(gm_fft_radix2(0, re, im) < 0, "gm_fft_radix2 rejects n=0");
+
+    GmFreqBasis fb;
+    check(gm_freq_basis_init(&fb, 8, 0.05, 8.0, 0.02, 0.001) == 0,
+          "gm_freq_basis_init for NaN test");
+    gm_freq_basis_add(&fb, strtod("NAN", NULL), 1u);
+    check(fb.count == 0, "gm_freq_basis_add rejects NaN frequency");
+
+    double t2[2] = {0.0, 1.0}, y2[2] = {0.0, 0.0};
+    check(gm_add_residual_naff_freqs(&fb, 1, t2, y2, 1, 0u, 8) < 0,
+          "gm_add_residual_naff_freqs rejects n_samples < 2");
+    check(gm_add_residual_naff_freqs(&fb, 2, t2, y2, 1, 0u, 6) < 0,
+          "gm_add_residual_naff_freqs rejects non-power-of-2 n_fft");
+
+    double *ptrs[1] = {y2};
+    double dummy_c[2] = {0.0, 0.0};
+    check(gm_eval_freq_basis_residuals(2, t2, t2, 9, ptrs, &fb, 0, 1, dummy_c,
+                                       ptrs) < 0,
+          "gm_eval_freq_basis_residuals rejects n_eval > 8");
+    gm_freq_basis_free(&fb);
+
+    char huge_path[1100];
+    memset(huge_path, 'a', sizeof(huge_path) - 1);
+    huge_path[sizeof(huge_path) - 1] = '\0';
+    check(te_ensure_parent_dirs(NULL) < 0, "te_ensure_parent_dirs rejects NULL");
+    check(te_ensure_parent_dirs(huge_path) < 0,
+          "te_ensure_parent_dirs rejects path >= 1024");
   }
 }
 

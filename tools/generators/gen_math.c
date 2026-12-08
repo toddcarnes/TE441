@@ -30,10 +30,14 @@ const double GM_ICRF_TO_J2000_ECLIP[3][3] = {
     {3.2896444238031943e-08, 9.1748212991456968e-01, 3.9777699944494449e-01},
     {-1.0206949565339592e-07, -3.9777699944493955e-01, 9.1748212991456679e-01}};
 
-void gm_state_to_equinoctial(const double pos_icrf[3], const double vel_icrf[3],
-                             double mu_km3s2, double *a_au, double *lam_rad,
-                             double *k_eq, double *h_eq, double *q_eq,
-                             double *p_eq) {
+int gm_state_to_equinoctial(const double pos_icrf[3], const double vel_icrf[3],
+                            double mu_km3s2, double *a_au, double *lam_rad,
+                            double *k_eq, double *h_eq, double *q_eq,
+                            double *p_eq) {
+  if (!pos_icrf || !vel_icrf || !a_au || !lam_rad || !k_eq || !h_eq || !q_eq ||
+      !p_eq || !(mu_km3s2 > 0.0) || !isfinite(mu_km3s2))
+    return -1;
+
   double r[3], v[3];
   for (int i = 0; i < 3; ++i) {
     r[i] = GM_ICRF_TO_J2000_ECLIP[i][0] * pos_icrf[0] +
@@ -45,14 +49,20 @@ void gm_state_to_equinoctial(const double pos_icrf[3], const double vel_icrf[3],
   }
 
   double r_mag = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+  if (!(r_mag > 0.0) || !isfinite(r_mag))
+    return -1;
   double v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
   double h_vec[3] = {r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2],
                      r[0] * v[1] - r[1] * v[0]};
   double h_mag =
       sqrt(h_vec[0] * h_vec[0] + h_vec[1] * h_vec[1] + h_vec[2] * h_vec[2]);
+  if (!(h_mag > 0.0) || !isfinite(h_mag))
+    return -1;
   double w_hat[3] = {h_vec[0] / h_mag, h_vec[1] / h_mag, h_vec[2] / h_mag};
 
   double denom = 1.0 + w_hat[2];
+  if (fabs(denom) < 1e-15)
+    return -1;
   double q = -w_hat[1] / denom;
   double p = w_hat[0] / denom;
 
@@ -71,7 +81,10 @@ void gm_state_to_equinoctial(const double pos_icrf[3], const double vel_icrf[3],
   double k = e_vec[0] * f_vec[0] + e_vec[1] * f_vec[1] + e_vec[2] * f_vec[2];
   double h = e_vec[0] * g_vec[0] + e_vec[1] * g_vec[1] + e_vec[2] * g_vec[2];
 
-  double a_km = -mu_km3s2 / (v2 - 2.0 * mu_km3s2 / r_mag);
+  double vis_viva = v2 - 2.0 * mu_km3s2 / r_mag;
+  if (!(vis_viva < 0.0) || !isfinite(vis_viva))
+    return -1;
+  double a_km = -mu_km3s2 / vis_viva;
   double X1 = r[0] * f_vec[0] + r[1] * f_vec[1] + r[2] * f_vec[2];
   double Y1 = r[0] * g_vec[0] + r[1] * g_vec[1] + r[2] * g_vec[2];
 
@@ -88,6 +101,7 @@ void gm_state_to_equinoctial(const double pos_icrf[3], const double vel_icrf[3],
   *h_eq = h;
   *q_eq = q;
   *p_eq = p;
+  return 0;
 }
 
 int gm_cholesky_factor(int n, double *A) {
@@ -127,7 +141,9 @@ void gm_cholesky_solve(int n, const double *L, const double *b, double *x) {
   }
 }
 
-void gm_fft_radix2(int n, double *re, double *im) {
+int gm_fft_radix2(int n, double *re, double *im) {
+  if (n <= 0 || (n & (n - 1)) != 0 || !re || !im)
+    return -1;
   int j = 0;
   for (int i = 1; i < n; ++i) {
     int bit = n >> 1;
@@ -164,6 +180,7 @@ void gm_fft_radix2(int n, double *re, double *im) {
       }
     }
   }
+  return 0;
 }
 
 double gm_hann_proj_power(int n, const double *t_yr, const double *sig,
@@ -227,6 +244,8 @@ void gm_freq_basis_free(GmFreqBasis *fb) {
 }
 
 void gm_freq_basis_add(GmFreqBasis *fb, double freq_cy_yr, uint32_t deg) {
+  if (!fb || !isfinite(freq_cy_yr))
+    return;
   double f = fabs(freq_cy_yr);
   if (f < fb->f_min || f > fb->f_max)
     return;
@@ -258,15 +277,19 @@ static int cmp_gm_peak_desc(const void *a, const void *b) {
   return (pa < pb) ? 1 : ((pa > pb) ? -1 : 0);
 }
 
-void gm_add_residual_naff_freqs(GmFreqBasis *fb, int n_samples,
-                                const double *t_yr, const double *res,
-                                int max_new, uint32_t deg, int n_fft) {
+int gm_add_residual_naff_freqs(GmFreqBasis *fb, int n_samples,
+                               const double *t_yr, const double *res,
+                               int max_new, uint32_t deg, int n_fft) {
+  if (!fb || !t_yr || !res || n_samples < 2 || max_new <= 0 || n_fft < 4 ||
+      (n_fft & (n_fft - 1)) != 0 || !(t_yr[n_samples - 1] > t_yr[0]))
+    return -1;
+
   double *re = (double *)calloc((size_t)n_fft, sizeof(double));
   double *im = (double *)calloc((size_t)n_fft, sizeof(double));
   if (!re || !im) {
     free(re);
     free(im);
-    return;
+    return -3;
   }
 
   double dt = (t_yr[n_samples - 1] - t_yr[0]) / (double)(n_fft - 1);
@@ -281,7 +304,11 @@ void gm_add_residual_naff_freqs(GmFreqBasis *fb, int n_samples,
     double hw = 0.5 * (1.0 - cos(GM_TWO_PI * (double)i / (double)(n_fft - 1)));
     re[i] = val * hw;
   }
-  gm_fft_radix2(n_fft, re, im);
+  if (gm_fft_radix2(n_fft, re, im) != 0) {
+    free(re);
+    free(im);
+    return -1;
+  }
 
   int half = n_fft / 2;
   double df = 1.0 / ((double)n_fft * dt);
@@ -289,7 +316,7 @@ void gm_add_residual_naff_freqs(GmFreqBasis *fb, int n_samples,
   if (!peaks) {
     free(re);
     free(im);
-    return;
+    return -3;
   }
 
   int np = 0;
@@ -310,30 +337,37 @@ void gm_add_residual_naff_freqs(GmFreqBasis *fb, int n_samples,
   int n_sub = (n_samples + stride - 1) / stride;
   double *ts = (double *)malloc((size_t)n_sub * sizeof(double));
   double *rs = (double *)malloc((size_t)n_sub * sizeof(double));
-  if (ts && rs) {
-    int k = 0;
-    for (int i = 0; i < n_samples; i += stride) {
-      ts[k] = t_yr[i];
-      rs[k] = res[i];
-      k++;
-    }
-    int added = 0;
-    for (int i = 0; i < np && added < max_new; ++i) {
-      double f_est = (double)peaks[i].bin * df;
-      if (f_est < fb->f_min || f_est > fb->f_max)
-        continue;
-      int before = fb->count;
-      double f_ref = gm_refine_naff_freq(k, ts, rs, f_est, df);
-      gm_freq_basis_add(fb, f_ref, deg);
-      if (fb->count > before)
-        added++;
-    }
+  if (!ts || !rs) {
+    free(ts);
+    free(rs);
+    free(peaks);
+    free(re);
+    free(im);
+    return -3;
+  }
+  int k = 0;
+  for (int i = 0; i < n_samples; i += stride) {
+    ts[k] = t_yr[i];
+    rs[k] = res[i];
+    k++;
+  }
+  int added = 0;
+  for (int i = 0; i < np && added < max_new; ++i) {
+    double f_est = (double)peaks[i].bin * df;
+    if (f_est < fb->f_min || f_est > fb->f_max)
+      continue;
+    int before = fb->count;
+    double f_ref = gm_refine_naff_freq(k, ts, rs, f_est, df);
+    gm_freq_basis_add(fb, f_ref, deg);
+    if (fb->count > before)
+      added++;
   }
   free(ts);
   free(rs);
   free(peaks);
   free(re);
   free(im);
+  return 0;
 }
 
 int gm_fit_freq_basis_cholesky(int n_samples, const double *t_yr,
@@ -439,11 +473,15 @@ int gm_fit_freq_basis_cholesky(int n_samples, const double *t_yr,
   return 0;
 }
 
-void gm_eval_freq_basis_residuals(int n_samples, const double *t_yr,
-                                  const double *tau, int n_eval,
-                                  double *const *targets, const GmFreqBasis *fb,
-                                  int poly_deg, int n_cols,
-                                  const double *coeffs_flat, double **out_res) {
+int gm_eval_freq_basis_residuals(int n_samples, const double *t_yr,
+                                 const double *tau, int n_eval,
+                                 double *const *targets, const GmFreqBasis *fb,
+                                 int poly_deg, int n_cols,
+                                 const double *coeffs_flat, double **out_res) {
+  if (n_samples < 0 || n_eval < 0 || n_eval > 8 || poly_deg < 0 ||
+      n_cols <= poly_deg || !t_yr || !tau || !targets || !fb || !coeffs_flat ||
+      !out_res)
+    return -1;
   int i;
 #pragma omp parallel for schedule(static)
   for (i = 0; i < n_samples; ++i) {
@@ -472,22 +510,29 @@ void gm_eval_freq_basis_residuals(int n_samples, const double *t_yr,
     for (int e = 0; e < n_eval; ++e)
       out_res[e][i] = targets[e][i] - fv[e];
   }
+  return 0;
 }
 
-double gm_measure_mean_motion(TeEph *eph, TeBodyId body_id, int heliocentric,
-                              double mu_km3s2, int n_pts) {
+int gm_measure_mean_motion(TeEph *eph, TeBodyId body_id, int heliocentric,
+                           double mu_km3s2, int n_pts, double *out_n_cy_yr) {
+  if (!eph || !eph->impl || !out_n_cy_yr || n_pts < 2 ||
+      !(eph->info.t_end > eph->info.t_start))
+    return -1;
   double t_start = eph->info.t_start;
   double t_end = eph->info.t_end;
   double prev_lam = 0.0, unwrap = 0.0, first_lam = 0.0, last_lam = 0.0;
   for (int i = 0; i < n_pts; ++i) {
     double jed = t_start + ((double)i / (double)(n_pts - 1)) * (t_end - t_start);
     double pos[3], vel[3];
-    if (heliocentric)
-      te_eval_relative(eph, body_id, TE_BODY_SUN, jed, pos, vel);
-    else
-      te_eval_body(eph, body_id, jed, pos, vel);
+    int rc = heliocentric
+                 ? te_eval_relative(eph, body_id, TE_BODY_SUN, jed, pos, vel)
+                 : te_eval_body(eph, body_id, jed, pos, vel);
+    if (rc != TE_OK)
+      return -1;
     double a, lam, k, h, q, p;
-    gm_state_to_equinoctial(pos, vel, mu_km3s2, &a, &lam, &k, &h, &q, &p);
+    if (gm_state_to_equinoctial(pos, vel, mu_km3s2, &a, &lam, &k, &h, &q, &p) !=
+        0)
+      return -1;
     if (i == 0) {
       first_lam = lam;
     } else {
@@ -499,13 +544,17 @@ double gm_measure_mean_motion(TeEph *eph, TeBodyId body_id, int heliocentric,
     last_lam = lam + unwrap;
   }
   double span_yr = (t_end - t_start) / GM_JULIAN_YEAR;
-  return (last_lam - first_lam) / (GM_TWO_PI * span_yr);
+  *out_n_cy_yr = (last_lam - first_lam) / (GM_TWO_PI * span_yr);
+  return 0;
 }
 
 int gm_verify_body_vs_eph(TeEph *ref_eph, const char *gen_path,
                           TeBodyId body_id, uint32_t n_epochs, double *rms_km,
                           double *max_km, double *rms_as, double *max_as,
                           double *rms_v, double *max_v, double *worst_jed) {
+  if (!ref_eph || !ref_eph->impl || !gen_path || n_epochs == 0u ||
+      !(ref_eph->info.t_end > ref_eph->info.t_start))
+    return -1;
   TeEph gen = {0};
   if (te_open(gen_path, TE_LOAD_MEMORY, &gen) != 0)
     return -1;
