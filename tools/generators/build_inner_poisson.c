@@ -107,10 +107,22 @@ static void build_inner_planet_basis(GmFreqBasis *fb, int self_idx,
 
 static int build_one_inner(const InnerSpec *sp, const char *eph_path,
                            const char *out_path) {
+  int rc = -1;
   TeEph eph = {0};
+  double *st_yr = NULL, *stau = NULL;
+  double *sun_xyz[3] = {NULL, NULL, NULL};
+  double *sres[2] = {NULL, NULL};
+  GmFreqBasis sun_fb = {0};
+  double *sun_coeffs = NULL;
+  double *t_yr = NULL, *tau = NULL;
+  double *elem[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+  double *pres[4] = {NULL, NULL, NULL, NULL};
+  GmFreqBasis fb = {0};
+  double *coeffs_flat = NULL;
+
   if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
     fprintf(stderr, "ERROR: failed to open %s\n", eph_path);
-    return -1;
+    goto cleanup;
   }
 
   double t_start = eph.info.t_start;
@@ -127,27 +139,22 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
     if (gm_measure_mean_motion(&eph, (TeBodyId)p, 1, mu, mm_pts[p],
                                &f_mean[p]) != 0) {
       fprintf(stderr, "ERROR: failed measuring mean motion for body %d\n", p);
-      te_close(&eph);
-      return -1;
+      goto cleanup;
     }
   }
 
   /* ---- Step 1: Fit embedded Sun SSB ICRF Cartesian Poisson model ---- */
   int ns = sp->n_sun_samples;
-  double *st_yr = (double *)malloc((size_t)ns * sizeof(double));
-  double *stau = (double *)malloc((size_t)ns * sizeof(double));
-  double *sun_xyz[3] = {0};
+  st_yr = (double *)malloc((size_t)ns * sizeof(double));
+  stau = (double *)malloc((size_t)ns * sizeof(double));
   int alloc_ok = (st_yr && stau);
   for (int a = 0; a < 3; ++a) {
     sun_xyz[a] = (double *)malloc((size_t)ns * sizeof(double));
     if (!sun_xyz[a]) alloc_ok = 0;
   }
   if (!alloc_ok) {
-    free(st_yr);
-    free(stau);
-    for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
-    te_close(&eph);
-    return -3;
+    rc = -3;
+    goto cleanup;
   }
 
   printf("Sampling %d Sun SSB states for %s...\n", ns, sp->cli_name);
@@ -156,58 +163,35 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
     st_yr[i] = (jed - t_mid) / GM_JULIAN_YEAR;
     stau[i] = st_yr[i] / t_half_yr;
     double ps[3];
-    if (te_eval_body(&eph, TE_BODY_SUN, jed, ps, NULL) != 0) {
-      free(st_yr);
-      free(stau);
-      for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
-      te_close(&eph);
-      return -1;
-    }
+    if (te_eval_body(&eph, TE_BODY_SUN, jed, ps, NULL) != 0)
+      goto cleanup;
     sun_xyz[0][i] = ps[0];
     sun_xyz[1][i] = ps[1];
     sun_xyz[2][i] = ps[2];
   }
 
   double sdt_yr = (t_end - t_start) / ((double)(ns - 1) * GM_JULIAN_YEAR);
-  GmFreqBasis sun_fb;
   if (gm_freq_basis_init(&sun_fb, sp->max_freqs, 1.0 / sp->max_period_yr,
                          0.95 * (0.5 / sdt_yr),
                          0.5 / ((double)ns * sdt_yr),
                          1.0 / sp->slow_period_yr) != 0) {
-    free(st_yr);
-    free(stau);
-    for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
-    te_close(&eph);
-    return -3;
+    rc = -3;
+    goto cleanup;
   }
   build_sun_ssb_basis(&sun_fb, f_mean);
 
   int n_sun_cols = 0;
-  double *sun_coeffs = NULL;
   if (gm_fit_freq_basis_cholesky(ns, st_yr, stau, 3, sun_xyz, &sun_fb,
                                  sp->sun_poly_deg, RIDGE_ALPHA, &n_sun_cols,
-                                 &sun_coeffs) != 0) {
-    gm_freq_basis_free(&sun_fb);
-    free(st_yr);
-    free(stau);
-    for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
-    te_close(&eph);
-    return -1;
-  }
+                                 &sun_coeffs) != 0)
+    goto cleanup;
 
   /* 2 NAFF rounds on Sun X, Y residuals */
-  double *sres[2] = {(double *)malloc((size_t)ns * sizeof(double)),
-                     (double *)malloc((size_t)ns * sizeof(double))};
+  sres[0] = (double *)malloc((size_t)ns * sizeof(double));
+  sres[1] = (double *)malloc((size_t)ns * sizeof(double));
   if (!sres[0] || !sres[1]) {
-    free(sres[0]);
-    free(sres[1]);
-    free(sun_coeffs);
-    gm_freq_basis_free(&sun_fb);
-    free(st_yr);
-    free(stau);
-    for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
-    te_close(&eph);
-    return -3;
+    rc = -3;
+    goto cleanup;
   }
   for (int srnd = 0; srnd < 2; ++srnd) {
     if (gm_eval_freq_basis_residuals(ns, st_yr, stau, 2, sun_xyz, &sun_fb,
@@ -216,34 +200,17 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
         gm_add_residual_naff_freqs(&sun_fb, ns, st_yr, sres[0], 30, 1u,
                                    sp->n_fft) != 0 ||
         gm_add_residual_naff_freqs(&sun_fb, ns, st_yr, sres[1], 20, 1u,
-                                   sp->n_fft) != 0) {
-      free(sres[0]);
-      free(sres[1]);
-      free(sun_coeffs);
-      gm_freq_basis_free(&sun_fb);
-      free(st_yr);
-      free(stau);
-      for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
-      te_close(&eph);
-      return -1;
-    }
+                                   sp->n_fft) != 0)
+      goto cleanup;
     free(sun_coeffs);
     sun_coeffs = NULL;
     if (gm_fit_freq_basis_cholesky(ns, st_yr, stau, 3, sun_xyz, &sun_fb,
                                    sp->sun_poly_deg, RIDGE_ALPHA, &n_sun_cols,
-                                   &sun_coeffs) != 0) {
-      free(sres[0]);
-      free(sres[1]);
-      gm_freq_basis_free(&sun_fb);
-      free(st_yr);
-      free(stau);
-      for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
-      te_close(&eph);
-      return -1;
-    }
+                                   &sun_coeffs) != 0)
+      goto cleanup;
   }
-  free(sres[0]);
-  free(sres[1]);
+  free(sres[0]); sres[0] = NULL;
+  free(sres[1]); sres[1] = NULL;
 
   /* Prune Sun frequencies < sun_prune_km */
   {
@@ -273,37 +240,25 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
     sun_coeffs = NULL;
     if (gm_fit_freq_basis_cholesky(ns, st_yr, stau, 3, sun_xyz, &sun_fb,
                                    sp->sun_poly_deg, RIDGE_ALPHA, &n_sun_cols,
-                                   &sun_coeffs) != 0) {
-      gm_freq_basis_free(&sun_fb);
-      free(st_yr);
-      free(stau);
-      for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
-      te_close(&eph);
-      return -1;
-    }
+                                   &sun_coeffs) != 0)
+      goto cleanup;
   }
-  free(st_yr);
-  free(stau);
-  for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
+  free(st_yr); st_yr = NULL;
+  free(stau);  stau = NULL;
+  for (int a = 0; a < 3; ++a) { free(sun_xyz[a]); sun_xyz[a] = NULL; }
 
   /* ---- Step 2: Fit heliocentric equinoctial planet Poisson model ---- */
   int np = sp->n_samples;
-  double *t_yr = (double *)malloc((size_t)np * sizeof(double));
-  double *tau = (double *)malloc((size_t)np * sizeof(double));
-  double *elem[6] = {0};
+  t_yr = (double *)malloc((size_t)np * sizeof(double));
+  tau = (double *)malloc((size_t)np * sizeof(double));
   alloc_ok = (t_yr && tau);
   for (int e = 0; e < 6; ++e) {
     elem[e] = (double *)malloc((size_t)np * sizeof(double));
     if (!elem[e]) alloc_ok = 0;
   }
   if (!alloc_ok) {
-    free(t_yr);
-    free(tau);
-    for (int e = 0; e < 6; ++e) free(elem[e]);
-    free(sun_coeffs);
-    gm_freq_basis_free(&sun_fb);
-    te_close(&eph);
-    return -3;
+    rc = -3;
+    goto cleanup;
   }
 
   printf("Sampling %d heliocentric %s states...\n", np, sp->cli_name);
@@ -313,26 +268,12 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
     t_yr[i] = (jed - t_mid) / GM_JULIAN_YEAR;
     tau[i] = t_yr[i] / t_half_yr;
     double pos[3], vel[3];
-    if (te_eval_relative(&eph, sp->body_id, TE_BODY_SUN, jed, pos, vel) != 0) {
-      free(t_yr);
-      free(tau);
-      for (int e = 0; e < 6; ++e) free(elem[e]);
-      free(sun_coeffs);
-      gm_freq_basis_free(&sun_fb);
-      te_close(&eph);
-      return -1;
-    }
+    if (te_eval_relative(&eph, sp->body_id, TE_BODY_SUN, jed, pos, vel) != 0)
+      goto cleanup;
     double a_au, lam_rad, k_eq, h_eq, q_eq, p_eq;
     if (gm_state_to_equinoctial(pos, vel, sp->mu_helio, &a_au, &lam_rad, &k_eq,
-                                &h_eq, &q_eq, &p_eq) != 0) {
-      free(t_yr);
-      free(tau);
-      for (int e = 0; e < 6; ++e) free(elem[e]);
-      free(sun_coeffs);
-      gm_freq_basis_free(&sun_fb);
-      te_close(&eph);
-      return -1;
-    }
+                                &h_eq, &q_eq, &p_eq) != 0)
+      goto cleanup;
     if (i > 0) {
       double dl = lam_rad - prev_lam;
       if (dl > M_PI) unwrap_off -= GM_TWO_PI;
@@ -348,52 +289,28 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
   }
 
   double dt_yr = (t_end - t_start) / ((double)(np - 1) * GM_JULIAN_YEAR);
-  GmFreqBasis fb;
   if (gm_freq_basis_init(&fb, sp->max_freqs, 1.0 / sp->max_period_yr,
                          0.95 * (0.5 / dt_yr), 0.5 / ((double)np * dt_yr),
                          1.0 / sp->slow_period_yr) != 0) {
-    free(t_yr);
-    free(tau);
-    for (int e = 0; e < 6; ++e) free(elem[e]);
-    free(sun_coeffs);
-    gm_freq_basis_free(&sun_fb);
-    te_close(&eph);
-    return -3;
+    rc = -3;
+    goto cleanup;
   }
   build_inner_planet_basis(&fb, (int)sp->body_id, f_mean);
 
   int n_cols = 0;
-  double *coeffs_flat = NULL;
   if (gm_fit_freq_basis_cholesky(np, t_yr, tau, 6, elem, &fb, sp->poly_deg,
-                                 RIDGE_ALPHA, &n_cols, &coeffs_flat) != 0) {
-    gm_freq_basis_free(&fb);
-    free(t_yr);
-    free(tau);
-    for (int e = 0; e < 6; ++e) free(elem[e]);
-    free(sun_coeffs);
-    gm_freq_basis_free(&sun_fb);
-    te_close(&eph);
-    return -1;
-  }
+                                 RIDGE_ALPHA, &n_cols, &coeffs_flat) != 0)
+    goto cleanup;
 
   /* 3 rounds of NAFF residual refinement on planet equinoctial elements */
-  double *pres[4] = {0};
   int pres_ok = 1;
   for (int e = 0; e < 4; ++e) {
     pres[e] = (double *)malloc((size_t)np * sizeof(double));
     if (!pres[e]) pres_ok = 0;
   }
   if (!pres_ok) {
-    for (int e = 0; e < 4; ++e) free(pres[e]);
-    free(coeffs_flat);
-    gm_freq_basis_free(&fb);
-    free(t_yr);
-    free(tau);
-    for (int e = 0; e < 6; ++e) free(elem[e]);
-    free(sun_coeffs);
-    gm_freq_basis_free(&sun_fb);
-    te_close(&eph);
-    return -3;
+    rc = -3;
+    goto cleanup;
   }
   for (int rnd = 0; rnd < 3; ++rnd) {
     if (gm_eval_freq_basis_residuals(np, t_yr, tau, 4, elem, &fb, sp->poly_deg,
@@ -401,100 +318,30 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
         gm_add_residual_naff_freqs(&fb, np, t_yr, pres[1], 30, 1u, sp->n_fft) != 0 ||
         gm_add_residual_naff_freqs(&fb, np, t_yr, pres[2], 20, 1u, sp->n_fft) != 0 ||
         gm_add_residual_naff_freqs(&fb, np, t_yr, pres[3], 20, 1u, sp->n_fft) != 0 ||
-        gm_add_residual_naff_freqs(&fb, np, t_yr, pres[0], 15, 1u, sp->n_fft) != 0) {
-      for (int e = 0; e < 4; ++e) free(pres[e]);
-      free(coeffs_flat);
-      gm_freq_basis_free(&fb);
-      free(t_yr);
-      free(tau);
-      for (int e = 0; e < 6; ++e) free(elem[e]);
-      free(sun_coeffs);
-      gm_freq_basis_free(&sun_fb);
-      te_close(&eph);
-      return -1;
-    }
+        gm_add_residual_naff_freqs(&fb, np, t_yr, pres[0], 15, 1u, sp->n_fft) != 0)
+      goto cleanup;
     free(coeffs_flat);
     coeffs_flat = NULL;
     if (gm_fit_freq_basis_cholesky(np, t_yr, tau, 6, elem, &fb, sp->poly_deg,
-                                   RIDGE_ALPHA, &n_cols, &coeffs_flat) != 0) {
-      for (int e = 0; e < 4; ++e) free(pres[e]);
-      gm_freq_basis_free(&fb);
-      free(t_yr);
-      free(tau);
-      for (int e = 0; e < 6; ++e) free(elem[e]);
-      free(sun_coeffs);
-      gm_freq_basis_free(&sun_fb);
-      te_close(&eph);
-      return -1;
-    }
+                                   RIDGE_ALPHA, &n_cols, &coeffs_flat) != 0)
+      goto cleanup;
   }
-  for (int e = 0; e < 4; ++e) free(pres[e]);
+  for (int e = 0; e < 4; ++e) { free(pres[e]); pres[e] = NULL; }
 
   /* Prune planet frequencies < prune_thresh_km */
-  {
-    double a_ref_km = sp->a_ref_au * GM_AU_KM;
-    int kept = 0, col = sp->poly_deg + 1;
-    for (int f = 0; f < fb.count; ++f) {
-      uint32_t deg = fb.list[f].deg;
-      int best_deg = -1;
-      for (uint32_t m = 0; m <= deg; ++m) {
-        double c_a = hypot(coeffs_flat[(size_t)0 * n_cols + col],
-                           coeffs_flat[(size_t)0 * n_cols + col + 1]) *
-                     GM_AU_KM;
-        double c_lam = hypot(coeffs_flat[(size_t)1 * n_cols + col],
-                             coeffs_flat[(size_t)1 * n_cols + col + 1]) *
-                       GM_DEG_TO_RAD * a_ref_km;
-        double c_k = hypot(coeffs_flat[(size_t)2 * n_cols + col],
-                           coeffs_flat[(size_t)2 * n_cols + col + 1]) *
-                     a_ref_km;
-        double c_h = hypot(coeffs_flat[(size_t)3 * n_cols + col],
-                           coeffs_flat[(size_t)3 * n_cols + col + 1]) *
-                     a_ref_km;
-        double c_q = hypot(coeffs_flat[(size_t)4 * n_cols + col],
-                           coeffs_flat[(size_t)4 * n_cols + col + 1]) *
-                     2.0 * a_ref_km;
-        double c_p = hypot(coeffs_flat[(size_t)5 * n_cols + col],
-                           coeffs_flat[(size_t)5 * n_cols + col + 1]) *
-                     2.0 * a_ref_km;
-        if (sqrt(c_a * c_a + c_lam * c_lam + c_k * c_k + c_h * c_h + c_q * c_q +
-                 c_p * c_p) >= sp->prune_thresh_km)
-          best_deg = (int)m;
-        col += 2;
-      }
-      if (best_deg >= 0) {
-        fb.list[kept] = fb.list[f];
-        fb.list[kept].deg = (uint32_t)best_deg;
-        kept++;
-      }
-    }
-    fb.count = kept;
-    free(coeffs_flat);
-    coeffs_flat = NULL;
-    if (gm_fit_freq_basis_cholesky(np, t_yr, tau, 6, elem, &fb, sp->poly_deg,
-                                   RIDGE_ALPHA, &n_cols, &coeffs_flat) != 0) {
-      gm_freq_basis_free(&fb);
-      free(t_yr);
-      free(tau);
-      for (int e = 0; e < 6; ++e) free(elem[e]);
-      free(sun_coeffs);
-      gm_freq_basis_free(&sun_fb);
-      te_close(&eph);
-      return -1;
-    }
-  }
+  if (gm_prune_equinoctial_basis(&fb, sp->poly_deg, n_cols, coeffs_flat,
+                                 sp->a_ref_au, sp->prune_thresh_km) < 0)
+    goto cleanup;
+  free(coeffs_flat);
+  coeffs_flat = NULL;
+  if (gm_fit_freq_basis_cholesky(np, t_yr, tau, 6, elem, &fb, sp->poly_deg,
+                                 RIDGE_ALPHA, &n_cols, &coeffs_flat) != 0)
+    goto cleanup;
 
   const TeCatalogEntry *ce = te_catalog_for_body(sp->body_id, 0);
   if (!ce) {
     fprintf(stderr, "ERROR: missing catalog entry for %s\n", sp->cli_name);
-    free(coeffs_flat);
-    free(sun_coeffs);
-    gm_freq_basis_free(&fb);
-    gm_freq_basis_free(&sun_fb);
-    free(t_yr);
-    free(tau);
-    for (int e = 0; e < 6; ++e) free(elem[e]);
-    te_close(&eph);
-    return -1;
+    goto cleanup;
   }
   InnerPoisHdr hdr;
   memset(&hdr, 0, sizeof(hdr));
@@ -535,18 +382,10 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
       (size_t)sun_fb.count * sizeof(EquinPoisFreq) +
       3u * (size_t)n_sun_cols * sizeof(double);
 
-  free(coeffs_flat);
-  free(sun_coeffs);
-  gm_freq_basis_free(&fb);
-  gm_freq_basis_free(&sun_fb);
-  free(t_yr);
-  free(tau);
-  for (int e = 0; e < 6; ++e) free(elem[e]);
-
   if (!wok) {
     fprintf(stderr, "ERROR: write failed for %s\n", out_path);
-    te_close(&eph);
-    return -4;
+    rc = -4;
+    goto cleanup;
   }
 
   double rms_km = 0, max_km = 0, rms_as = 0, max_as = 0, rms_v = 0, max_v = 0,
@@ -555,20 +394,29 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
                             &max_km, &rms_as, &max_as, &rms_v, &max_v,
                             &wj) != 0) {
     fprintf(stderr, "ERROR: verification failed for %s\n", out_path);
-    te_close(&eph);
-    return -1;
+    goto cleanup;
   }
   printf("Wrote %s (%zu bytes, %.2f KB) | 50k verify via te441: "
          "RMS=%.2f km (%.4f\"), MAX=%.2f km (%.4f\"), vel RMS=%.3e km/s\n",
          out_path, total_bytes, (double)total_bytes / 1024.0, rms_km, rms_as,
          max_km, max_as, rms_v);
-  te_close(&eph);
-  return 0;
-}
+  rc = 0;
 
-static int has_bin_suffix(const char *s) {
-  size_t n = strlen(s);
-  return (n >= 4 && strcmp(s + n - 4, ".bin") == 0);
+cleanup:
+  for (int e = 0; e < 4; ++e) free(pres[e]);
+  free(coeffs_flat);
+  gm_freq_basis_free(&fb);
+  free(t_yr);
+  free(tau);
+  for (int e = 0; e < 6; ++e) free(elem[e]);
+  for (int a = 0; a < 2; ++a) free(sres[a]);
+  free(sun_coeffs);
+  gm_freq_basis_free(&sun_fb);
+  free(st_yr);
+  free(stau);
+  for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
+  te_close(&eph);
+  return rc;
 }
 
 int main(int argc, char **argv) {
@@ -616,11 +464,8 @@ int main(int argc, char **argv) {
         return 1;
       }
       char out_path[512];
-      int n = has_bin_suffix(out_arg)
-                  ? snprintf(out_path, sizeof(out_path), "%s", out_arg)
-                  : snprintf(out_path, sizeof(out_path), "%s/%s", out_arg,
-                             ce->rel_path);
-      if (n < 0 || (size_t)n >= sizeof(out_path)) {
+      if (te_resolve_out_path(out_arg, ce->rel_path, out_path,
+                              sizeof(out_path)) != 0) {
         fprintf(stderr, "ERROR: output path too long\n");
         return 1;
       }

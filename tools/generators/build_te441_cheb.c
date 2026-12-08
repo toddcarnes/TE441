@@ -21,15 +21,11 @@
  */
 
 #include "cheb_builder.h"
+#include "gen_mkdir.h"
 #include "te441_format.h"
 
 #include <stdio.h>
 #include <string.h>
-
-static int has_bin_suffix(const char *s) {
-  size_t n = strlen(s);
-  return (n >= 4 && strcmp(s + n - 4, ".bin") == 0);
-}
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -80,11 +76,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   char out_path[512];
-  int n = has_bin_suffix(out_arg)
-              ? snprintf(out_path, sizeof(out_path), "%s", out_arg)
-              : snprintf(out_path, sizeof(out_path), "%s/%s", out_arg,
-                         ce->rel_path);
-  if (n < 0 || (size_t)n >= sizeof(out_path)) {
+  if (te_resolve_out_path(out_arg, ce->rel_path, out_path, sizeof(out_path)) !=
+      0) {
     fprintf(stderr, "ERROR: output path too long\n");
     return 1;
   }

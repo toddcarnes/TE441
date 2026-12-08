@@ -256,6 +256,109 @@ static void test_gen_math_in_process(void) {
     check(te_ensure_parent_dirs(NULL) < 0, "te_ensure_parent_dirs rejects NULL");
     check(te_ensure_parent_dirs(huge_path) < 0,
           "te_ensure_parent_dirs rejects path >= 1024");
+
+    /* Additional guards for Cholesky, freq-basis fit/residuals, cheb overflow, and path resolver */
+    check(gm_cholesky_factor(0, NULL) < 0, "gm_cholesky_factor rejects n=0/NULL");
+    int dummy_nc = 0;
+    double *dummy_out = NULL;
+    check(gm_fit_freq_basis_cholesky(0, t2, t2, 1, ptrs, &fb, 0, 1e-4, &dummy_nc,
+                                     &dummy_out) < 0,
+          "gm_fit_freq_basis_cholesky rejects n_samples <= 0");
+    check(gm_eval_freq_basis_residuals(2, t2, t2, 1, ptrs, &fb, 0, 5, dummy_c,
+                                       ptrs) < 0,
+          "gm_eval_freq_basis_residuals rejects mismatched n_cols");
+    unsigned char *ov_buf = NULL;
+    size_t ov_sz = 0;
+    check(te_cheb_fit_payload("MARSCHEB", 3, 0.0, 1e20, 1.0, 4u,
+                              analytic_orbit_3d, NULL, &ov_buf, &ov_sz) < 0,
+          "te_cheb_fit_payload rejects uint32 n_blocks overflow");
+    char rp[64];
+    check(te_resolve_out_path("custom.bin", "Chebyshev/mars.bin", rp, sizeof(rp)) == 0 &&
+          strcmp(rp, "custom.bin") == 0,
+          "te_resolve_out_path keeps explicit .bin");
+    check(te_resolve_out_path("data", "Chebyshev/mars.bin", rp, sizeof(rp)) == 0 &&
+          strcmp(rp, "data/Chebyshev/mars.bin") == 0,
+          "te_resolve_out_path joins dir + rel_path");
+    check(te_resolve_out_path("data", "Chebyshev/mars.bin", rp, 8u) < 0,
+          "te_resolve_out_path rejects small buffer");
+  }
+
+  /* 5. Shared polynomial fit/eval, Delaunay Cholesky, and equinoctial pruner */
+  {
+    /* Chebyshev-orthogonal 1D polynomial fit + derivative */
+    const int N = 128;
+    double tau[128], y[128];
+    for (int i = 0; i < N; ++i) {
+      tau[i] = -1.0 + 2.0 * ((double)i / (double)(N - 1));
+      double u = tau[i];
+      y[i] = 1.5 - 2.0 * u + 0.75 * u * u - 0.25 * u * u * u;
+    }
+    double c[4] = {0};
+    check(gm_fit_poly_1d_cheb(N, tau, y, 3, c) == 0, "gm_fit_poly_1d_cheb cubic");
+    double dv = 0.0;
+    double v = gm_eval_poly(c, 3, 0.5, 2.0, &dv);
+    double exp_v = 1.5 - 1.0 + 0.1875 - 0.03125;
+    double exp_dv = (-2.0 + 1.5 * 0.5 - 0.75 * 0.25) * 2.0;
+    check(fabs(v - exp_v) < 1e-12 && fabs(dv - exp_dv) < 1e-12,
+          "gm_eval_poly value & derivative match exact cubic");
+
+    /* Delaunay basis + chunked Cholesky recovery on synthetic 3-target signal */
+    const double rates[5] = {12.368, 13.255, 1.0, 13.422, 13.368};
+    GmDelaunayBasis tb = {0};
+    check(gm_delaunay_basis_init(&tb, 16, rates, 1.0 / 32000.0) == 0,
+          "gm_delaunay_basis_init");
+    gm_delaunay_basis_add(&tb, 0, 1, 0, 0, 0, 0.0, 0u);
+    gm_delaunay_basis_add(&tb, 0, -1, 0, 0, 0, 0.0, 1u); /* same freq -> upgrades deg to 1 */
+    check(tb.count == 1 && tb.list[0].deg == 1u,
+          "gm_delaunay_basis_add deduplicates and upgrades degree");
+
+    double t_yr[128], a0[128], a1[128], a2[128], a3[128], a4[128];
+    double y0[128], y1[128], y2[128];
+    for (int i = 0; i < N; ++i) {
+      t_yr[i] = 10.0 * tau[i];
+      a0[i] = GM_TWO_PI * rates[0] * t_yr[i];
+      a1[i] = GM_TWO_PI * rates[1] * t_yr[i];
+      a2[i] = GM_TWO_PI * rates[2] * t_yr[i];
+      a3[i] = GM_TWO_PI * rates[3] * t_yr[i];
+      a4[i] = GM_TWO_PI * rates[4] * t_yr[i];
+      y0[i] = 0.2 + 0.5 * cos(a1[i]) - 0.3 * sin(a1[i]);
+      y1[i] = -0.1 + 0.4 * tau[i] * cos(a1[i]);
+      y2[i] = 3.0 + 0.2 * tau[i] + 0.1 * sin(a1[i]);
+    }
+    double *av[5] = {a0, a1, a2, a3, a4};
+    double *tg[3] = {y0, y1, y2};
+    int nc = 0;
+    double *cf = NULL;
+    check(gm_fit_delaunay_cholesky(N, 1, t_yr, tau, av, tg, &tb, 1, 1e-12, &nc,
+                                   &cf) == 0 && cf != NULL,
+          "gm_fit_delaunay_cholesky solves synthetic 3-target system");
+    if (cf) {
+      check(nc == 6 && fabs(cf[0 * nc + 0] - 0.2) < 1e-9 &&
+                fabs(cf[0 * nc + 2] - 0.5) < 1e-9 &&
+                fabs(cf[0 * nc + 3] - (-0.3)) < 1e-9 &&
+                fabs(cf[1 * nc + 4] - 0.4) < 1e-9,
+            "gm_fit_delaunay_cholesky recovers exact coefficients");
+      free(cf);
+    }
+    gm_delaunay_basis_free(&tb);
+
+    /* Equinoctial basis pruner keeps large term and drops tiny term */
+    GmFreqBasis pfb = {0};
+    check(gm_freq_basis_init(&pfb, 8, 0.01, 10.0, 0.01, 0.001) == 0,
+          "gm_freq_basis_init for pruner");
+    gm_freq_basis_add(&pfb, 1.0, 0u);
+    gm_freq_basis_add(&pfb, 2.0, 0u);
+    /* poly_deg=0 -> 1 + 2 + 2 = 5 cols, 6 targets */
+    double pcoeffs[6 * 5];
+    memset(pcoeffs, 0, sizeof(pcoeffs));
+    pcoeffs[0 * 5 + 1] = 1e-3; /* freq 0: 1e-3 AU ~ 149,598 km (keep) */
+    pcoeffs[0 * 5 + 3] = 1e-9; /* freq 1: 1e-9 AU ~ 0.15 km (drop at 10 km) */
+    check(gm_prune_equinoctial_basis(&pfb, 0, 5, pcoeffs, 1.0, 10.0) == 1 &&
+              pfb.count == 1 && fabs(pfb.list[0].freq_cy_yr - 1.0) < 1e-12,
+          "gm_prune_equinoctial_basis keeps strong freq and drops weak freq");
+    check(gm_prune_equinoctial_basis(&pfb, 0, 99, pcoeffs, 1.0, 10.0) < 0,
+          "gm_prune_equinoctial_basis rejects mismatched n_cols");
+    gm_freq_basis_free(&pfb);
   }
 }
 

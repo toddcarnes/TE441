@@ -122,6 +122,48 @@ int gm_verify_body_vs_eph(TeEph *ref_eph, const char *gen_path,
                           double *max_km, double *rms_as, double *max_as,
                           double *rms_v, double *max_v, double *worst_jed);
 
+/* Fit a degree-`deg` (1 <= deg <= 19) polynomial in Chebyshev basis T_0..T_deg(tau)
+ * and convert to exact monomials in `out_c[0..deg]`. Returns 0 on success. */
+int gm_fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg,
+                        double *out_c);
+
+/* Evaluate a degree-`deg` monomial polynomial in `tau` and optional derivative
+ * d/dt_yr (scaled by `inv_half = 1 / t_half_yr`). */
+double gm_eval_poly(const double *c, int deg, double tau, double inv_half,
+                    double *deriv_yr);
+
+/* Dynamic Delaunay multi-index term basis for Moon & Libration Poisson fits */
+typedef struct {
+  MoonLibrTerm *list;
+  int count;
+  int cap;
+  double arg_rate[5]; /* Linear rates (cy/yr) of D, l, l', F, W1 */
+  double min_df;
+} GmDelaunayBasis;
+
+int gm_delaunay_basis_init(GmDelaunayBasis *tb, int cap,
+                           const double arg_rate[5], double min_df);
+void gm_delaunay_basis_free(GmDelaunayBasis *tb);
+double gm_delaunay_term_freq(const GmDelaunayBasis *tb, const MoonLibrTerm *t);
+void gm_delaunay_basis_add(GmDelaunayBasis *tb, int iD, int il, int ilp, int iF,
+                           int iW, double extra_f, uint8_t deg);
+
+/* Assemble and solve chunked OpenMP ridge-regularized normal equations for
+ * 3 target series over a Delaunay term basis (Moon & Libration generators). */
+int gm_fit_delaunay_cholesky(int n_samples, int sample_stride,
+                             const double *t_yr, const double *tau,
+                             double *const arg_vals[5],
+                             double *const targets[3],
+                             const GmDelaunayBasis *tb, int poly_deg,
+                             double ridge_alpha, int *out_n_cols,
+                             double **out_coeffs_flat);
+
+/* Prune equinoctial Poisson frequencies whose combined 6-element km impact is
+ * below `thresh_km`, compacting `fb->list` in place. Returns kept count or -1. */
+int gm_prune_equinoctial_basis(GmFreqBasis *fb, int poly_deg, int n_cols,
+                               const double *coeffs_flat, double a_ref_au,
+                               double thresh_km);
+
 #ifdef __cplusplus
 }
 #endif

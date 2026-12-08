@@ -274,44 +274,12 @@ static int build_one_outer(const OuterSpec *sp, const char *eph_path,
   }
 
   /* Prune frequencies below prune_thresh_km */
-  double a_ref_km = sp->a_ref_au * GM_AU_KM;
-  int kept = 0;
-  int col = sp->poly_deg + 1;
-  for (int f = 0; f < fb.count; ++f) {
-    uint32_t deg = fb.list[f].deg;
-    int best_deg = -1;
-    for (uint32_t m = 0; m <= deg; ++m) {
-      double c_a = hypot(coeffs_flat[(size_t)0 * n_cols + col],
-                         coeffs_flat[(size_t)0 * n_cols + col + 1]) *
-                   GM_AU_KM;
-      double c_lam = hypot(coeffs_flat[(size_t)1 * n_cols + col],
-                           coeffs_flat[(size_t)1 * n_cols + col + 1]) *
-                     GM_DEG_TO_RAD * a_ref_km;
-      double c_k = hypot(coeffs_flat[(size_t)2 * n_cols + col],
-                         coeffs_flat[(size_t)2 * n_cols + col + 1]) *
-                   a_ref_km;
-      double c_h = hypot(coeffs_flat[(size_t)3 * n_cols + col],
-                         coeffs_flat[(size_t)3 * n_cols + col + 1]) *
-                   a_ref_km;
-      double c_q = hypot(coeffs_flat[(size_t)4 * n_cols + col],
-                         coeffs_flat[(size_t)4 * n_cols + col + 1]) *
-                   2.0 * a_ref_km;
-      double c_p = hypot(coeffs_flat[(size_t)5 * n_cols + col],
-                         coeffs_flat[(size_t)5 * n_cols + col + 1]) *
-                   2.0 * a_ref_km;
-      double imp = sqrt(c_a * c_a + c_lam * c_lam + c_k * c_k + c_h * c_h +
-                        c_q * c_q + c_p * c_p);
-      if (imp >= sp->prune_thresh_km)
-        best_deg = (int)m;
-      col += 2;
-    }
-    if (best_deg >= 0) {
-      fb.list[kept] = fb.list[f];
-      fb.list[kept].deg = (uint32_t)best_deg;
-      kept++;
-    }
+  if (gm_prune_equinoctial_basis(&fb, sp->poly_deg, n_cols, coeffs_flat,
+                                 sp->a_ref_au, sp->prune_thresh_km) < 0) {
+    free(coeffs_flat);
+    gm_freq_basis_free(&fb);
+    goto fail;
   }
-  fb.count = kept;
   free(coeffs_flat);
   coeffs_flat = NULL;
 
@@ -400,11 +368,6 @@ fail:
   return -1;
 }
 
-static int has_bin_suffix(const char *s) {
-  size_t n = strlen(s);
-  return (n >= 4 && strcmp(s + n - 4, ".bin") == 0);
-}
-
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (argc < 2) {
@@ -450,11 +413,8 @@ int main(int argc, char **argv) {
         return 1;
       }
       char out_path[512];
-      int n = has_bin_suffix(out_arg)
-                  ? snprintf(out_path, sizeof(out_path), "%s", out_arg)
-                  : snprintf(out_path, sizeof(out_path), "%s/%s", out_arg,
-                             ce->rel_path);
-      if (n < 0 || (size_t)n >= sizeof(out_path)) {
+      if (te_resolve_out_path(out_arg, ce->rel_path, out_path,
+                              sizeof(out_path)) != 0) {
         fprintf(stderr, "ERROR: output path too long\n");
         return 1;
       }

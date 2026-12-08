@@ -63,7 +63,10 @@ static int pack_one_bundle(int is_cheb_bundle, const char *data_dir, const char 
         fprintf(stderr, "ERROR: output path too long for %s\n", out_name);
         return -1;
     }
-    te_ensure_parent_dirs(out_path);
+    if (te_ensure_parent_dirs(out_path) != 0) {
+        fprintf(stderr, "ERROR: failed creating parent directories for %s\n", out_path);
+        return -1;
+    }
     uint64_t pos = 0;
     if (te_pack_bundle_files(is_cheb_bundle, data_dir, out_path, t_start, t_end,
                              au_km, emrat, consts, n_consts, &pos) != 0)

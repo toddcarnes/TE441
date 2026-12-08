@@ -442,6 +442,25 @@ static void test_malformed_inputs(const char *valid_tep_path) {
             free(bun);
         }
     }
+
+    /* 13. Under-covered Chebyshev payload (n_blocks * block_days < t_end - t_start) */
+    {
+        unsigned char bad_cheb[sizeof(ChebPayloadHdr) + 3 * 2 * sizeof(double)];
+        memset(bad_cheb, 0, sizeof(bad_cheb));
+        ChebPayloadHdr ch;
+        memset(&ch, 0, sizeof(ch));
+        memcpy(ch.magic, "MARSCHEB", 8);
+        ch.version = 1u;
+        ch.n_blocks = 1u;
+        ch.n_coeff = 2u;
+        ch.t_start = 2451545.0;
+        ch.t_end = 2451645.0;  /* 100-day span */
+        ch.block_days = 10.0;  /* only 10 days covered */
+        memcpy(bad_cheb, &ch, sizeof(ch));
+        check(te_open_memory(bad_cheb, sizeof(bad_cheb), TE_LOAD_AUTO, &bad) == TE_ERR_FORMAT,
+              "reject under-covered Chebyshev n_blocks * block_days < span");
+        te_close(&bad);
+    }
 }
 
 /* Hermetic in-memory tests exercising te_open_memory() across all formats
@@ -677,6 +696,44 @@ static void test_memory_and_synthetic_formats(const char *valid_tep_path, TeEph 
                   fabs(lv[0] - 0.1) < 1e-15 && fabs(lv[1] - 0.2) < 1e-15 &&
                   fabs(lv[2] - 0.3) < 1e-15,
                   "synthetic JPL DE Libration");
+            te_close(&j);
+            free(jpl);
+        }
+    }
+
+    /* 6. Minimal 357-double (2856-byte) synthetic JPL DE binary file in memory */
+    {
+        const uint32_t rec_d = 357u;
+        const size_t rec_b = (size_t)rec_d * sizeof(double); /* 2856 bytes */
+        unsigned char *jpl = (unsigned char *)calloc(3, rec_b);
+        check(jpl != NULL, "alloc minimal 357-double JPL DE");
+        if (jpl) {
+            memcpy(jpl, "JPL Planetary Ephemeris DE441", 29);
+            memcpy(jpl + 252, "AU    ", 6);
+            double ss[3] = { 2451545.0, 2451577.0, 32.0 };
+            int32_t ncon = 1, denum = 441;
+            double au = TE441_DE441_AU_KM, emrat = TE441_DE441_EMRAT;
+            int32_t ipt[12][3] = {0};
+            ipt[0][0] = 346; ipt[0][1] = 4; ipt[0][2] = 1; /* ends at 345 + 12 = 357 */
+            memcpy(jpl + 2652, ss, 24);
+            memcpy(jpl + 2676, &ncon, 4);
+            memcpy(jpl + 2680, &au, 8);
+            memcpy(jpl + 2688, &emrat, 8);
+            memcpy(jpl + 2696, ipt, sizeof(ipt));
+            memcpy(jpl + 2840, &denum, 4);
+            double *rec1 = (double *)(jpl + rec_b);
+            rec1[0] = au;
+            double *rec2 = (double *)(jpl + 2 * rec_b);
+            rec2[0] = 2451545.0;
+            rec2[1] = 2451577.0;
+            rec2[345] = 123.0;
+            TeEph j = {0};
+            double p[3];
+            check(te_open_memory(jpl, 3 * rec_b, TE_LOAD_AUTO, &j) == TE_OK,
+                  "open minimal 357-double JPL DE");
+            check(te_eval_body(&j, TE_BODY_MERCURY, 2451561.0, p, NULL) == TE_OK &&
+                  fabs(p[0] - 123.0) < 1e-12,
+                  "eval minimal 357-double JPL DE");
             te_close(&j);
             free(jpl);
         }

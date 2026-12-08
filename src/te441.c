@@ -171,12 +171,12 @@ static int64_t tell64(FILE *fp) {
 static int file_source_read_at(TeByteSource *src, uint64_t offset, void *dst,
                                size_t len) {
   if (!src || !src->fp || offset > src->size || len > src->size - offset)
-    return -4;
+    return TE_ERR_IO;
   if (len == 0)
-    return 0;
+    return TE_OK;
   if (seek64(src->fp, (int64_t)offset, SEEK_SET) != 0)
-    return -4;
-  return (fread(dst, 1, len, src->fp) == len) ? 0 : -4;
+    return TE_ERR_IO;
+  return (fread(dst, 1, len, src->fp) == len) ? TE_OK : TE_ERR_IO;
 }
 
 static void file_source_close(TeByteSource *src) {
@@ -189,10 +189,10 @@ static void file_source_close(TeByteSource *src) {
 static int mem_source_read_at(TeByteSource *src, uint64_t offset, void *dst,
                               size_t len) {
   if (!src || !src->mem || offset > src->size || len > src->size - offset)
-    return -4;
+    return TE_ERR_IO;
   if (len > 0)
     memcpy(dst, src->mem + offset, len);
-  return 0;
+  return TE_OK;
 }
 
 static void mem_source_close(TeByteSource *src) {
@@ -203,16 +203,16 @@ static void mem_source_close(TeByteSource *src) {
 static int bs_read_at(TeByteSource *src, uint64_t offset, void *dst,
                       size_t len) {
   if (!src || !src->read_at)
-    return -4;
+    return TE_ERR_IO;
   return src->read_at(src, offset, dst, len);
 }
 
 static int bs_read_seq(TeByteSource *src, uint64_t *cur, void *dst,
                        size_t len) {
-  if (bs_read_at(src, *cur, dst, len) != 0)
-    return -4;
+  if (bs_read_at(src, *cur, dst, len) != TE_OK)
+    return TE_ERR_IO;
   *cur += (uint64_t)len;
-  return 0;
+  return TE_OK;
 }
 
 static void bs_close(TeByteSource *src) {
@@ -258,14 +258,14 @@ static int validate_freq_cols(uint32_t poly_deg, uint32_t n_freqs,
                               uint32_t n_cols, const EquinPoisFreq *freqs) {
   uint64_t expected = (uint64_t)poly_deg + 1u;
   if (expected > (uint64_t)n_cols)
-    return -1;
+    return TE_ERR_FORMAT;
   for (uint32_t i = 0; i < n_freqs; ++i) {
     uint64_t tc = 2u * ((uint64_t)freqs[i].deg + 1u);
     if (tc > (uint64_t)n_cols - expected)
-      return -1;
+      return TE_ERR_FORMAT;
     expected += tc;
   }
-  return (expected == (uint64_t)n_cols) ? 0 : -1;
+  return (expected == (uint64_t)n_cols) ? TE_OK : TE_ERR_FORMAT;
 }
 
 /*
@@ -287,13 +287,15 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
 
   if (me->fmt == TE_FMT_CHEB_3D || me->fmt == TE_FMT_CHEB_2D) {
     ChebPayloadHdr h;
-    if (bs_read_seq(src, &cur, &h, sizeof(h)) != 0)
-      return -4;
+    if (bs_read_seq(src, &cur, &h, sizeof(h)) != TE_OK)
+      return TE_ERR_IO;
     if (memcmp(h.magic, me->magic, 8) != 0 || h.version != 1u ||
         h.n_blocks == 0u || h.n_coeff == 0u || !isfinite(h.t_start) ||
         !isfinite(h.t_end) || !isfinite(h.block_days) || h.t_end < h.t_start ||
-        h.block_days <= 0.0) {
-      return -2;
+        h.block_days <= 0.0 ||
+        (h.t_end - h.t_start) >
+            (double)h.n_blocks * h.block_days * (1.0 + 1e-12)) {
+      return TE_ERR_FORMAT;
     }
     int nc = (me->fmt == TE_FMT_CHEB_2D) ? 2 : 3;
     if (alloc_overflows((size_t)nc, (size_t)h.n_coeff))
@@ -323,29 +325,30 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
       size_t total_d = (size_t)h.n_blocks * per_blk;
       s->cheb_ram = (double *)malloc(total_d * sizeof(double));
       if (!s->cheb_ram)
-        return -3;
-      if (bs_read_seq(src, &cur, s->cheb_ram, total_d * sizeof(double)) != 0)
-        return -4;
+        return TE_ERR_NOMEM;
+      if (bs_read_seq(src, &cur, s->cheb_ram, total_d * sizeof(double)) !=
+          TE_OK)
+        return TE_ERR_IO;
     } else {
       s->cheb_cache = (double *)malloc(per_blk * sizeof(double));
       if (!s->cheb_cache)
-        return -3;
+        return TE_ERR_NOMEM;
     }
-    return 0;
+    return TE_OK;
   }
 
   if (me->fmt == TE_FMT_POIS_OUTER) {
     OuterPoisHdr h;
-    if (bs_read_seq(src, &cur, &h, sizeof(h)) != 0)
-      return -4;
+    if (bs_read_seq(src, &cur, &h, sizeof(h)) != TE_OK)
+      return TE_ERR_IO;
     if (memcmp(h.magic, me->magic, 8) != 0 || h.version != 1u ||
         h.n_cols == 0u || !isfinite(h.t_start) || !isfinite(h.t_end) ||
         !isfinite(h.t_mid) || !isfinite(h.t_half_yr) || h.t_end < h.t_start ||
         h.t_half_yr <= 0.0)
-      return -2;
+      return TE_ERR_FORMAT;
     if (alloc_overflows((size_t)h.n_freqs, sizeof(EquinPoisFreq)) ||
         alloc_overflows((size_t)h.n_cols, 6u * sizeof(double)))
-      return -3;
+      return TE_ERR_NOMEM;
     uint64_t need_bytes = (uint64_t)sizeof(h) +
                           (uint64_t)h.n_freqs * sizeof(EquinPoisFreq) +
                           6ULL * (uint64_t)h.n_cols * sizeof(double);
@@ -355,19 +358,19 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
       s->freqs =
           (EquinPoisFreq *)malloc((size_t)h.n_freqs * sizeof(EquinPoisFreq));
       if (!s->freqs)
-        return -3;
+        return TE_ERR_NOMEM;
     }
     size_t nc_tot = 6u * (size_t)h.n_cols;
     s->coeffs = (double *)malloc(nc_tot * sizeof(double));
     if (!s->coeffs)
-      return -3;
+      return TE_ERR_NOMEM;
     if ((h.n_freqs > 0 &&
          bs_read_seq(src, &cur, s->freqs,
-                     (size_t)h.n_freqs * sizeof(EquinPoisFreq)) != 0) ||
-        bs_read_seq(src, &cur, s->coeffs, nc_tot * sizeof(double)) != 0)
-      return -4;
-    if (validate_freq_cols(h.poly_deg, h.n_freqs, h.n_cols, s->freqs) != 0)
-      return -2;
+                     (size_t)h.n_freqs * sizeof(EquinPoisFreq)) != TE_OK) ||
+        bs_read_seq(src, &cur, s->coeffs, nc_tot * sizeof(double)) != TE_OK)
+      return TE_ERR_IO;
+    if (validate_freq_cols(h.poly_deg, h.n_freqs, h.n_cols, s->freqs) != TE_OK)
+      return TE_ERR_FORMAT;
 
     s->fmt = me->fmt;
     s->n_comp = 3;
@@ -378,23 +381,23 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
     s->poly_deg = h.poly_deg;
     s->n_freqs = h.n_freqs;
     s->n_cols = h.n_cols;
-    return 0;
+    return TE_OK;
   }
 
   if (me->fmt == TE_FMT_POIS_INNER) {
     InnerPoisHdr h;
-    if (bs_read_seq(src, &cur, &h, sizeof(h)) != 0)
-      return -4;
+    if (bs_read_seq(src, &cur, &h, sizeof(h)) != TE_OK)
+      return TE_ERR_IO;
     if (memcmp(h.magic, me->magic, 8) != 0 || h.version != 1u ||
         h.n_cols == 0u || h.n_sun_cols == 0u || !isfinite(h.t_start) ||
         !isfinite(h.t_end) || !isfinite(h.t_mid) || !isfinite(h.t_half_yr) ||
         h.t_end < h.t_start || h.t_half_yr <= 0.0)
-      return -2;
+      return TE_ERR_FORMAT;
     if (alloc_overflows((size_t)h.n_freqs, sizeof(EquinPoisFreq)) ||
         alloc_overflows((size_t)h.n_cols, 6u * sizeof(double)) ||
         alloc_overflows((size_t)h.n_sun_freqs, sizeof(EquinPoisFreq)) ||
         alloc_overflows((size_t)h.n_sun_cols, 3u * sizeof(double)))
-      return -3;
+      return TE_ERR_NOMEM;
     uint64_t need_bytes =
         (uint64_t)sizeof(h) + (uint64_t)h.n_freqs * sizeof(EquinPoisFreq) +
         6ULL * (uint64_t)h.n_cols * sizeof(double) +
@@ -406,35 +409,37 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
       s->freqs =
           (EquinPoisFreq *)malloc((size_t)h.n_freqs * sizeof(EquinPoisFreq));
       if (!s->freqs)
-        return -3;
+        return TE_ERR_NOMEM;
     }
     size_t nc_tot = 6u * (size_t)h.n_cols;
     s->coeffs = (double *)malloc(nc_tot * sizeof(double));
     if (!s->coeffs)
-      return -3;
+      return TE_ERR_NOMEM;
     if (h.n_sun_freqs > 0) {
       s->sun_freqs = (EquinPoisFreq *)malloc((size_t)h.n_sun_freqs *
                                              sizeof(EquinPoisFreq));
       if (!s->sun_freqs)
-        return -3;
+        return TE_ERR_NOMEM;
     }
     size_t nsc_tot = 3u * (size_t)h.n_sun_cols;
     s->sun_coeffs = (double *)malloc(nsc_tot * sizeof(double));
     if (!s->sun_coeffs)
-      return -3;
+      return TE_ERR_NOMEM;
     if ((h.n_freqs > 0 &&
          bs_read_seq(src, &cur, s->freqs,
-                     (size_t)h.n_freqs * sizeof(EquinPoisFreq)) != 0) ||
-        bs_read_seq(src, &cur, s->coeffs, nc_tot * sizeof(double)) != 0 ||
+                     (size_t)h.n_freqs * sizeof(EquinPoisFreq)) != TE_OK) ||
+        bs_read_seq(src, &cur, s->coeffs, nc_tot * sizeof(double)) != TE_OK ||
         (h.n_sun_freqs > 0 &&
          bs_read_seq(src, &cur, s->sun_freqs,
-                     (size_t)h.n_sun_freqs * sizeof(EquinPoisFreq)) != 0) ||
-        bs_read_seq(src, &cur, s->sun_coeffs, nsc_tot * sizeof(double)) != 0)
-      return -4;
-    if (validate_freq_cols(h.poly_deg, h.n_freqs, h.n_cols, s->freqs) != 0 ||
+                     (size_t)h.n_sun_freqs * sizeof(EquinPoisFreq)) != TE_OK) ||
+        bs_read_seq(src, &cur, s->sun_coeffs, nsc_tot * sizeof(double)) !=
+            TE_OK)
+      return TE_ERR_IO;
+    if (validate_freq_cols(h.poly_deg, h.n_freqs, h.n_cols, s->freqs) !=
+            TE_OK ||
         validate_freq_cols(h.sun_poly_deg, h.n_sun_freqs, h.n_sun_cols,
-                           s->sun_freqs) != 0)
-      return -2;
+                           s->sun_freqs) != TE_OK)
+      return TE_ERR_FORMAT;
 
     s->fmt = me->fmt;
     s->n_comp = 3;
@@ -448,28 +453,28 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
     s->sun_poly_deg = h.sun_poly_deg;
     s->n_sun_freqs = h.n_sun_freqs;
     s->n_sun_cols = h.n_sun_cols;
-    return 0;
+    return TE_OK;
   }
 
   if (me->fmt == TE_FMT_POIS_SUN) {
     SunPoisHdr h;
-    if (bs_read_seq(src, &cur, &h, sizeof(h)) != 0)
-      return -4;
+    if (bs_read_seq(src, &cur, &h, sizeof(h)) != TE_OK)
+      return TE_ERR_IO;
     if (memcmp(h.magic, me->magic, 8) != 0 || h.version != 1u ||
         !isfinite(h.t_start) || !isfinite(h.t_end) || !isfinite(h.t_ref) ||
         !isfinite(h.time_scale) || h.t_end < h.t_start || h.time_scale <= 0.0)
-      return -2;
+      return TE_ERR_FORMAT;
     uint32_t n = h.n_terms;
     if (alloc_overflows((size_t)n, sizeof(double)))
-      return -3;
+      return TE_ERR_NOMEM;
     uint64_t need_bytes =
         (uint64_t)sizeof(h) + 3ULL * (2ULL + 3ULL * (uint64_t)n) * sizeof(double);
     if (need_bytes > byte_size)
       return TE_ERR_IO;
     for (int a = 0; a < 3; ++a) {
       double meta[2];
-      if (bs_read_seq(src, &cur, meta, sizeof(meta)) != 0)
-        return -4;
+      if (bs_read_seq(src, &cur, meta, sizeof(meta)) != TE_OK)
+        return TE_ERR_IO;
       s->sun_c0[a] = meta[0];
       s->sun_c1[a] = meta[1];
       if (n > 0) {
@@ -477,14 +482,14 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
         s->sun_cos[a] = (double *)malloc((size_t)n * sizeof(double));
         s->sun_sin[a] = (double *)malloc((size_t)n * sizeof(double));
         if (!s->sun_omega[a] || !s->sun_cos[a] || !s->sun_sin[a])
-          return -3;
-        if (bs_read_seq(src, &cur, s->sun_omega[a], (size_t)n * sizeof(double)) !=
-                0 ||
+          return TE_ERR_NOMEM;
+        if (bs_read_seq(src, &cur, s->sun_omega[a],
+                        (size_t)n * sizeof(double)) != TE_OK ||
             bs_read_seq(src, &cur, s->sun_cos[a], (size_t)n * sizeof(double)) !=
-                0 ||
+                TE_OK ||
             bs_read_seq(src, &cur, s->sun_sin[a], (size_t)n * sizeof(double)) !=
-                0)
-          return -4;
+                TE_OK)
+          return TE_ERR_IO;
       }
     }
     s->fmt = me->fmt;
@@ -494,19 +499,19 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
     s->sun_n_terms = n;
     s->sun_t_ref = h.t_ref;
     s->sun_time_scale = h.time_scale;
-    return 0;
+    return TE_OK;
   }
 
   if (me->fmt == TE_FMT_POIS_MOON || me->fmt == TE_FMT_POIS_NUT ||
       me->fmt == TE_FMT_POIS_LIBR) {
     ArgPoisHdr h;
-    if (bs_read_seq(src, &cur, &h, sizeof(h)) != 0)
-      return -4;
+    if (bs_read_seq(src, &cur, &h, sizeof(h)) != TE_OK)
+      return TE_ERR_IO;
     if (memcmp(h.magic, me->magic, 8) != 0 || h.version != 1u ||
         h.arg_poly_deg > 32u || h.n_cols == 0u || !isfinite(h.t_start) ||
         !isfinite(h.t_end) || !isfinite(h.t_mid) || !isfinite(h.t_half_yr) ||
         h.t_end < h.t_start || h.t_half_yr <= 0.0)
-      return -2;
+      return TE_ERR_FORMAT;
 
     uint32_t n_ap = (me->fmt == TE_FMT_POIS_MOON)
                         ? 7u
@@ -514,7 +519,7 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
     int n_comp = (me->fmt == TE_FMT_POIS_NUT) ? 2 : 3;
     size_t ap_cnt = (size_t)n_ap * ((size_t)h.arg_poly_deg + 1u);
     if (alloc_overflows((size_t)h.n_cols, (size_t)n_comp * sizeof(double)))
-      return -3;
+      return TE_ERR_NOMEM;
     size_t c_cnt = (size_t)n_comp * (size_t)h.n_cols;
     uint64_t term_sz =
         (me->fmt == TE_FMT_POIS_NUT) ? sizeof(NutPoisTerm) : sizeof(MoonLibrTerm);
@@ -527,59 +532,59 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
 
     s->arg_poly = (double *)malloc(ap_cnt * sizeof(double));
     if (!s->arg_poly)
-      return -3;
-    if (bs_read_seq(src, &cur, s->arg_poly, ap_cnt * sizeof(double)) != 0)
-      return -4;
+      return TE_ERR_NOMEM;
+    if (bs_read_seq(src, &cur, s->arg_poly, ap_cnt * sizeof(double)) != TE_OK)
+      return TE_ERR_IO;
 
     uint64_t expected = (uint64_t)h.poly_deg + 1u;
     if (expected > (uint64_t)h.n_cols)
-      return -2;
+      return TE_ERR_FORMAT;
 
     if (me->fmt == TE_FMT_POIS_NUT) {
       if (alloc_overflows((size_t)h.n_terms, sizeof(NutPoisTerm)))
-        return -3;
+        return TE_ERR_NOMEM;
       if (h.n_terms > 0) {
         s->nut_terms =
             (NutPoisTerm *)malloc((size_t)h.n_terms * sizeof(NutPoisTerm));
         if (!s->nut_terms)
-          return -3;
+          return TE_ERR_NOMEM;
         if (bs_read_seq(src, &cur, s->nut_terms,
-                        (size_t)h.n_terms * sizeof(NutPoisTerm)) != 0)
-          return -4;
+                        (size_t)h.n_terms * sizeof(NutPoisTerm)) != TE_OK)
+          return TE_ERR_IO;
         for (uint32_t i = 0; i < h.n_terms; ++i) {
           uint64_t tc = 2u * ((uint64_t)s->nut_terms[i].deg + 1u);
           if (tc > (uint64_t)h.n_cols - expected)
-            return -2;
+            return TE_ERR_FORMAT;
           expected += tc;
         }
       }
     } else {
       if (alloc_overflows((size_t)h.n_terms, sizeof(MoonLibrTerm)))
-        return -3;
+        return TE_ERR_NOMEM;
       if (h.n_terms > 0) {
         s->ml_terms =
             (MoonLibrTerm *)malloc((size_t)h.n_terms * sizeof(MoonLibrTerm));
         if (!s->ml_terms)
-          return -3;
+          return TE_ERR_NOMEM;
         if (bs_read_seq(src, &cur, s->ml_terms,
-                        (size_t)h.n_terms * sizeof(MoonLibrTerm)) != 0)
-          return -4;
+                        (size_t)h.n_terms * sizeof(MoonLibrTerm)) != TE_OK)
+          return TE_ERR_IO;
         for (uint32_t i = 0; i < h.n_terms; ++i) {
           uint64_t tc = 2u * ((uint64_t)s->ml_terms[i].deg + 1u);
           if (tc > (uint64_t)h.n_cols - expected)
-            return -2;
+            return TE_ERR_FORMAT;
           expected += tc;
         }
       }
     }
     if (expected != (uint64_t)h.n_cols)
-      return -2;
+      return TE_ERR_FORMAT;
 
     s->coeffs = (double *)malloc(c_cnt * sizeof(double));
     if (!s->coeffs)
-      return -3;
-    if (bs_read_seq(src, &cur, s->coeffs, c_cnt * sizeof(double)) != 0)
-      return -4;
+      return TE_ERR_NOMEM;
+    if (bs_read_seq(src, &cur, s->coeffs, c_cnt * sizeof(double)) != TE_OK)
+      return TE_ERR_IO;
 
     s->fmt = me->fmt;
     s->n_comp = n_comp;
@@ -592,10 +597,10 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
     s->poly_deg = h.poly_deg;
     s->n_terms = h.n_terms;
     s->n_cols = h.n_cols;
-    return 0;
+    return TE_OK;
   }
 
-  return -2;
+  return TE_ERR_FORMAT;
 }
 
 /*
@@ -611,18 +616,18 @@ static int load_native_slot(TeByteSource *src, uint64_t byte_offset,
  *   - Records 2..(2 + n_recs - 1): Chebyshev data blocks covering `ss[2]` days.
  */
 static int try_open_jpl_de(TeByteSource *src, TeEph *eph) {
-  if (src->size < 2ULL * 4096ULL)
-    return -2;
+  if (src->size < 2ULL * 2856ULL)
+    return TE_ERR_FORMAT;
 
-  /* Read initial header portion (4096 bytes covers ttl, cnam[0..399], ss, ncon,
-   * au, emrat, ipt, denum, lpt) */
-  unsigned char hdr[4096];
-  if (bs_read_at(src, 0ULL, hdr, sizeof(hdr)) != 0)
-    return -4;
+  /* Read initial fixed header portion (2856 bytes = 357 doubles covers ttl,
+   * cnam[0..399], ss, ncon, au, emrat, ipt, denum, lpt) */
+  unsigned char hdr[2856];
+  if (bs_read_at(src, 0ULL, hdr, sizeof(hdr)) != TE_OK)
+    return TE_ERR_IO;
 
   /* Sanity checks for JPL DE binary header */
   if (memcmp(hdr, "JPL Planetary Ephemeris DE", 26) != 0)
-    return -2;
+    return TE_ERR_FORMAT;
 
   double ss[3], au_km, emrat;
   int32_t ncon, denum, ipt12[12][3], lpt[3];
@@ -638,7 +643,7 @@ static int try_open_jpl_de(TeByteSource *src, TeEph *eph) {
       ss[1] <= ss[0] || ss[2] <= 0.0 || !isfinite(au_km) || au_km < 1e8 ||
       !isfinite(emrat) || emrat < 50.0 || emrat > 100.0 || ncon <= 0 ||
       ncon > 2000 || denum < 100 || denum > 9999) {
-    return -2;
+    return TE_ERR_FORMAT;
   }
 
   /* Deduce record length (in doubles) from highest pointer in ipt[0..11] and
@@ -650,7 +655,7 @@ static int try_open_jpl_de(TeByteSource *src, TeEph *eph) {
       uint64_t end_d = (uint64_t)(ipt12[i][0] - 1) +
                        ncomp * (uint64_t)ipt12[i][1] * (uint64_t)ipt12[i][2];
       if (end_d > 4096ULL)
-        return -2;
+        return TE_ERR_FORMAT;
       if ((uint32_t)end_d > rec_doubles)
         rec_doubles = (uint32_t)end_d;
     }
@@ -659,7 +664,7 @@ static int try_open_jpl_de(TeByteSource *src, TeEph *eph) {
     uint64_t end_d = (uint64_t)(lpt[0] - 1) +
                      3ULL * (uint64_t)lpt[1] * (uint64_t)lpt[2];
     if (end_d > 4096ULL)
-      return -2;
+      return TE_ERR_FORMAT;
     if ((uint32_t)end_d > rec_doubles)
       rec_doubles = (uint32_t)end_d;
   }
@@ -673,11 +678,11 @@ static int try_open_jpl_de(TeByteSource *src, TeEph *eph) {
     return TE_ERR_FORMAT;
   double n_recs_d = (ss[1] - ss[0]) / ss[2];
   if (!isfinite(n_recs_d) || n_recs_d < 1.0 || n_recs_d > 1e12)
-    return -2;
+    return TE_ERR_FORMAT;
   int64_t n_recs = (int64_t)llround(n_recs_d);
   if (n_recs <= 0 || (uint64_t)n_recs > (UINT64_MAX / rec_bytes) - 2ULL ||
       src->size < (2ULL + (uint64_t)n_recs) * rec_bytes)
-    return -4;
+    return TE_ERR_IO;
 
   /* Read full Record 0 + Record 1 to extract all ncon exact constants */
   unsigned char *rec0 = (unsigned char *)malloc((size_t)rec_bytes);
@@ -685,14 +690,14 @@ static int try_open_jpl_de(TeByteSource *src, TeEph *eph) {
   if (!rec0 || !cvals) {
     free(rec0);
     free(cvals);
-    return -3;
+    return TE_ERR_NOMEM;
   }
 
-  if (bs_read_at(src, 0ULL, rec0, (size_t)rec_bytes) != 0 ||
-      bs_read_at(src, rec_bytes, cvals, (size_t)rec_bytes) != 0) {
+  if (bs_read_at(src, 0ULL, rec0, (size_t)rec_bytes) != TE_OK ||
+      bs_read_at(src, rec_bytes, cvals, (size_t)rec_bytes) != TE_OK) {
     free(rec0);
     free(cvals);
-    return -4;
+    return TE_ERR_IO;
   }
 
   TeEphInternal *im = eph->impl;
@@ -701,7 +706,7 @@ static int try_open_jpl_de(TeByteSource *src, TeEph *eph) {
   if (!im->consts || !im->jpl_rec_buf) {
     free(rec0);
     free(cvals);
-    return -3;
+    return TE_ERR_NOMEM;
   }
 
   for (int i = 0; i < ncon && (uint32_t)i < rec_doubles; ++i) {
@@ -747,7 +752,7 @@ static int try_open_jpl_de(TeByteSource *src, TeEph *eph) {
   im->src = *src;
   im->has_src = 1;
   memset(src, 0, sizeof(*src));
-  return 0;
+  return TE_OK;
 }
 
 /*
@@ -772,15 +777,15 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
   }
 
   char magic[8];
-  if (bs_read_at(src, 0ULL, magic, 8u) != 0) {
+  if (bs_read_at(src, 0ULL, magic, 8u) != TE_OK) {
     bs_close(src);
-    return -4;
+    return TE_ERR_IO;
   }
 
   eph->impl = (TeEphInternal *)calloc(1, sizeof(TeEphInternal));
   if (!eph->impl) {
     bs_close(src);
-    return -3;
+    return TE_ERR_NOMEM;
   }
   eph->impl->jpl_cached_rec = -1;
 
@@ -789,10 +794,10 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
       memcmp(magic, TE_MAGIC_BUNDLE_POIS, 8) == 0) {
     int is_cheb_bundle = (memcmp(magic, TE_MAGIC_BUNDLE_CHEB, 8) == 0);
     TeContainerHeader ch;
-    if (bs_read_at(src, 0ULL, &ch, sizeof(ch)) != 0) {
+    if (bs_read_at(src, 0ULL, &ch, sizeof(ch)) != TE_OK) {
       te_close(eph);
       bs_close(src);
-      return -4;
+      return TE_ERR_IO;
     }
     if (ch.version != 1u || ch.n_entries == 0u || ch.n_entries > TE_N_SLOTS ||
         !isfinite(ch.t_start) || !isfinite(ch.t_end) || ch.t_end < ch.t_start ||
@@ -868,12 +873,12 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
           (me->is_cheb != 0) != (is_cheb_bundle != 0)) {
         te_close(eph);
         bs_close(src);
-        return -2;
+        return TE_ERR_FORMAT;
       }
       int rc =
           load_native_slot(src, toc[i].byte_offset, toc[i].byte_size, me,
                            load_cheb_in_ram, &eph->impl->slots[toc[i].body_id]);
-      if (rc != 0) {
+      if (rc != TE_OK) {
         te_close(eph);
         bs_close(src);
         return rc;
@@ -900,7 +905,7 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
     } else {
       bs_close(src);
     }
-    return 0;
+    return TE_OK;
   }
 
   /* Case 2: Any of the 26 standalone per-body Chebyshev or Poisson .bin files
@@ -912,7 +917,7 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
         (mode == TE_LOAD_AUTO && src->size <= TE_AUTO_RAM_LIMIT);
     int rc = load_native_slot(src, 0ULL, src->size, me, load_cheb_in_ram,
                               &eph->impl->slots[me->body_id]);
-    if (rc != 0) {
+    if (rc != TE_OK) {
       te_close(eph);
       bs_close(src);
       return rc;
@@ -936,36 +941,36 @@ static int open_from_source(TeByteSource *src, TeLoadMode mode, TeEph *eph) {
     } else {
       bs_close(src);
     }
-    return 0;
+    return TE_OK;
   }
 
   /* Case 3: Official JPL binary ephemeris (DE441.eph / DE4xx) */
   int rc = try_open_jpl_de(src, eph);
-  if (rc != 0) {
+  if (rc != TE_OK) {
     te_close(eph);
     bs_close(src);
     return rc;
   }
-  return 0;
+  return TE_OK;
 }
 
 int te_open(const char *path, TeLoadMode mode, TeEph *eph) {
   if (!path || !eph)
-    return -1;
+    return TE_ERR_INVALID;
   memset(eph, 0, sizeof(*eph));
 
   FILE *fp = fopen(path, "rb");
   if (!fp)
-    return -1;
+    return TE_ERR_INVALID;
 
   if (seek64(fp, 0, SEEK_END) != 0) {
     fclose(fp);
-    return -4;
+    return TE_ERR_IO;
   }
   int64_t file_size = tell64(fp);
   if (file_size < 0) {
     fclose(fp);
-    return -4;
+    return TE_ERR_IO;
   }
 
   TeByteSource src;
@@ -979,7 +984,7 @@ int te_open(const char *path, TeLoadMode mode, TeEph *eph) {
 
 int te_open_memory(const void *buf, size_t size, TeLoadMode mode, TeEph *eph) {
   if (!buf || !eph)
-    return -1;
+    return TE_ERR_INVALID;
   memset(eph, 0, sizeof(*eph));
 
   TeByteSource src;
@@ -1076,7 +1081,7 @@ static void eval_cheb_poly(const double *block_c, int n_comp, uint32_t nc,
 static int eval_slot_cheb(TeEphInternal *im, TeSlot *s, double jed, double *val,
                           double *rate) {
   if (!(jed >= s->t_start && jed <= s->t_end))
-    return -1;
+    return TE_ERR_INVALID;
 
   double idx_d = floor((jed - s->t_start) / s->block_days);
   if (!isfinite(idx_d))
@@ -1093,7 +1098,7 @@ static int eval_slot_cheb(TeEphInternal *im, TeSlot *s, double jed, double *val,
   if (t1 > s->t_end)
     t1 = s->t_end;
   if (t1 <= t0)
-    return -1;
+    return TE_ERR_INVALID;
 
   size_t per_blk = (size_t)s->n_comp * (size_t)s->n_coeff;
   const double *c_ptr = NULL;
@@ -1102,13 +1107,13 @@ static int eval_slot_cheb(TeEphInternal *im, TeSlot *s, double jed, double *val,
     c_ptr = &s->cheb_ram[(size_t)blk * per_blk];
   } else {
     if (!im->has_src || !s->cheb_cache)
-      return -4;
+      return TE_ERR_IO;
     if ((int64_t)blk != s->cheb_cached_blk) {
       uint64_t off =
           s->cheb_data_off + (uint64_t)blk * (uint64_t)per_blk * sizeof(double);
       if (bs_read_at(&im->src, off, s->cheb_cache, per_blk * sizeof(double)) !=
-          0) {
-        return -4;
+          TE_OK) {
+        return TE_ERR_IO;
       }
       s->cheb_cached_blk = (int64_t)blk;
     }
@@ -1116,7 +1121,7 @@ static int eval_slot_cheb(TeEphInternal *im, TeSlot *s, double jed, double *val,
   }
 
   eval_cheb_poly(c_ptr, s->n_comp, s->n_coeff, t0, t1, jed, val, rate);
-  return 0;
+  return TE_OK;
 }
 
 /* Rotate a 3-vector from J2000.0 mean ecliptic to ICRF via R^T and scale. */
@@ -1242,7 +1247,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
                                     int add_sun_reflex, double pos_km[3],
                                     double vel_kms[3]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
-    return -1;
+    return TE_ERR_INVALID;
 
   double t_yr = (jed - s->t_mid) / DAYS_PER_JYR;
   double inv_half = 1.0 / s->t_half_yr;
@@ -1343,7 +1348,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
         vel_kms[a] += sv[a] * inv_sec;
     }
   }
-  return 0;
+  return TE_OK;
 }
 
 /*
@@ -1354,7 +1359,7 @@ static int eval_equinoctial_poisson(const TeSlot *s, double jed,
 static int eval_sun_poisson(const TeSlot *s, double jed, double pos_km[3],
                             double vel_kms[3]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
-    return -1;
+    return TE_ERR_INVALID;
   double tau = jed - s->sun_t_ref;
   double inv_scale = 1.0 / s->sun_time_scale;
   uint32_t n = s->sun_n_terms;
@@ -1373,7 +1378,7 @@ static int eval_sun_poisson(const TeSlot *s, double jed, double pos_km[3],
     if (vel_kms)
       vel_kms[a] = v_tau * inv_scale;
   }
-  return 0;
+  return TE_OK;
 }
 
 /*
@@ -1392,7 +1397,7 @@ static int eval_sun_poisson(const TeSlot *s, double jed, double pos_km[3],
 static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
                              double vel_kms[3]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
-    return -1;
+    return TE_ERR_INVALID;
   double t_yr = (jed - s->t_mid) / DAYS_PER_JYR;
   double inv_half = 1.0 / s->t_half_yr, tau = t_yr * inv_half,
          inv_sec = 1.0 / SEC_PER_JYR;
@@ -1450,7 +1455,7 @@ static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
                 yd * dg_vec[2] + vzd * w_vec[2] + zd * dw_vec[2];
     rot_eclip_to_icrf(vx, vy, vz, inv_sec, vel_kms);
   }
-  return 0;
+  return TE_OK;
 }
 
 /*
@@ -1461,7 +1466,7 @@ static int eval_moon_poisson(const TeSlot *s, double jed, double pos_km[3],
 static int eval_nut_poisson(const TeSlot *s, double jed, double nut_rad[2],
                             double rate_rads[2]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
-    return -1;
+    return TE_ERR_INVALID;
   double t_yr = (jed - s->t_mid) / DAYS_PER_JYR;
   double inv_half = 1.0 / s->t_half_yr, tau = t_yr * inv_half,
          inv_sec = 1.0 / SEC_PER_JYR;
@@ -1494,7 +1499,7 @@ static int eval_nut_poisson(const TeSlot *s, double jed, double nut_rad[2],
     rate_rads[0] = dv[0] * inv_sec;
     rate_rads[1] = dv[1] * inv_sec;
   }
-  return 0;
+  return TE_OK;
 }
 
 /*
@@ -1507,7 +1512,7 @@ static int eval_nut_poisson(const TeSlot *s, double jed, double nut_rad[2],
 static int eval_libr_poisson(const TeSlot *s, double jed, double euler_rad[3],
                              double rate_rads[3]) {
   if (!(jed >= s->t_start && jed <= s->t_end))
-    return -1;
+    return TE_ERR_INVALID;
   double t_yr = (jed - s->t_mid) / DAYS_PER_JYR;
   double inv_half = 1.0 / s->t_half_yr, tau = t_yr * inv_half,
          inv_sec = 1.0 / SEC_PER_JYR;
@@ -1542,7 +1547,7 @@ static int eval_libr_poisson(const TeSlot *s, double jed, double euler_rad[3],
     rate_rads[1] = dv[1] * inv_sec;
     rate_rads[2] = (dargs[5] + dv[2]) * inv_sec;
   }
-  return 0;
+  return TE_OK;
 }
 
 /*
@@ -1557,10 +1562,10 @@ static int eval_libr_poisson(const TeSlot *s, double jed, double euler_rad[3],
 static int eval_jpl_slot(TeEphInternal *im, int slot_idx, int n_comp,
                          double jed, double *val, double *rate) {
   if (!(jed >= im->jpl_ss[0] && jed <= im->jpl_ss[1]))
-    return -1;
+    return TE_ERR_INVALID;
   const int32_t *ipt = im->jpl_ipt[slot_idx];
   if (ipt[0] <= 0 || ipt[1] <= 0 || ipt[2] <= 0)
-    return -1;
+    return TE_ERR_INVALID;
 
   int64_t r = (int64_t)floor((jed - im->jpl_ss[0]) / im->jpl_ss[2]);
   if (r < 0)
@@ -1571,8 +1576,8 @@ static int eval_jpl_slot(TeEphInternal *im, int slot_idx, int n_comp,
   if (r != im->jpl_cached_rec) {
     uint64_t rec_bytes = (uint64_t)im->jpl_rec_doubles * (uint64_t)sizeof(double);
     if (bs_read_at(&im->src, (2ULL + (uint64_t)r) * rec_bytes, im->jpl_rec_buf,
-                   (size_t)rec_bytes) != 0) {
-      return -4;
+                   (size_t)rec_bytes) != TE_OK) {
+      return TE_ERR_IO;
     }
     im->jpl_cached_rec = r;
   }
@@ -1601,16 +1606,16 @@ static int eval_jpl_slot(TeEphInternal *im, int slot_idx, int n_comp,
   int base = off + si * n_comp * nc;
   eval_cheb_poly(&im->jpl_rec_buf[base], n_comp, (uint32_t)nc, t0, t1, jed, val,
                  rate);
-  return 0;
+  return TE_OK;
 }
 
 /* ---- Core slot dispatcher (0..12) ---- */
 static int eval_slot(TeEph *eph, int slot_idx, double jed, double *val,
                      double *rate) {
   if (!eph || !eph->impl || !val || slot_idx < 0 || slot_idx >= TE_N_SLOTS)
-    return -1;
+    return TE_ERR_INVALID;
   if (!(eph->info.body_mask & (1u << (unsigned)slot_idx)))
-    return -1;
+    return TE_ERR_INVALID;
 
   TeEphInternal *im = eph->impl;
   if (im->is_jpl) {
@@ -1636,7 +1641,7 @@ static int eval_slot(TeEph *eph, int slot_idx, double jed, double *val,
   case TE_FMT_POIS_LIBR:
     return eval_libr_poisson(s, jed, val, rate);
   default:
-    return -1;
+    return TE_ERR_INVALID;
   }
 }
 
@@ -1652,26 +1657,26 @@ static int eval_slot(TeEph *eph, int slot_idx, double jed, double *val,
 int te_eval_body(TeEph *eph, TeBodyId body_id, double jed, double pos_km[3],
                  double vel_kms[3]) {
   if (!eph || !eph->impl || !pos_km)
-    return -1;
+    return TE_ERR_INVALID;
   if (!(jed >= eph->info.t_start && jed <= eph->info.t_end))
-    return -1;
+    return TE_ERR_INVALID;
 
   if (body_id == TE_BODY_SSB) {
     pos_km[0] = pos_km[1] = pos_km[2] = 0.0;
     if (vel_kms)
       vel_kms[0] = vel_kms[1] = vel_kms[2] = 0.0;
-    return 0;
+    return TE_OK;
   }
 
   if (body_id == TE_BODY_EARTH_SSB || body_id == TE_BODY_MOON_SSB) {
     if (!te_has_body(eph, body_id))
-      return -1;
+      return TE_ERR_INVALID;
     double emb_p[3], emb_v[3], m_p[3], m_v[3];
     int rc = eval_slot(eph, TE_BODY_EMB, jed, emb_p, vel_kms ? emb_v : NULL);
-    if (rc != 0)
+    if (rc != TE_OK)
       return rc;
     rc = eval_slot(eph, TE_BODY_MOON_GEO, jed, m_p, vel_kms ? m_v : NULL);
-    if (rc != 0)
+    if (rc != TE_OK)
       return rc;
 
     double inv_1p = 1.0 / (1.0 + eph->info.emrat);
@@ -1682,14 +1687,14 @@ int te_eval_body(TeEph *eph, TeBodyId body_id, double jed, double pos_km[3],
       if (vel_kms)
         vel_kms[a] = emb_v[a] + scale * m_v[a];
     }
-    return 0;
+    return TE_OK;
   }
 
   if ((int)body_id >= 0 && (int)body_id <= TE_BODY_SUN) {
     return eval_slot(eph, (int)body_id, jed, pos_km, vel_kms);
   }
 
-  return -1;
+  return TE_ERR_INVALID;
 }
 
 /* Return non-zero if `id` is an SSB-referenced Cartesian trajectory body
@@ -1702,11 +1707,11 @@ static int is_ssb_body(TeBodyId id) {
 int te_eval_relative(TeEph *eph, TeBodyId target, TeBodyId center, double jed,
                      double pos_km[3], double vel_kms[3]) {
   if (!eph || !eph->impl || !pos_km)
-    return -1;
+    return TE_ERR_INVALID;
   if (!is_ssb_body(target) || !is_ssb_body(center))
-    return -1;
+    return TE_ERR_INVALID;
   if (!(jed >= eph->info.t_start && jed <= eph->info.t_end))
-    return -1;
+    return TE_ERR_INVALID;
 
   if (target == center) {
     if (target != TE_BODY_SSB && !te_has_body(eph, target))
@@ -1723,22 +1728,22 @@ int te_eval_relative(TeEph *eph, TeBodyId target, TeBodyId center, double jed,
   }
   if (target == TE_BODY_EARTH_SSB && center == TE_BODY_MOON_SSB) {
     int rc = eval_slot(eph, TE_BODY_MOON_GEO, jed, pos_km, vel_kms);
-    if (rc != 0)
+    if (rc != TE_OK)
       return rc;
     for (int a = 0; a < 3; ++a) {
       pos_km[a] = -pos_km[a];
       if (vel_kms)
         vel_kms[a] = -vel_kms[a];
     }
-    return 0;
+    return TE_OK;
   }
 
   double pt[3], vt[3], pc[3], vc[3];
   int rc = te_eval_body(eph, target, jed, pt, vel_kms ? vt : NULL);
-  if (rc != 0)
+  if (rc != TE_OK)
     return rc;
   rc = te_eval_body(eph, center, jed, pc, vel_kms ? vc : NULL);
-  if (rc != 0)
+  if (rc != TE_OK)
     return rc;
 
   for (int a = 0; a < 3; ++a) {
@@ -1746,7 +1751,7 @@ int te_eval_relative(TeEph *eph, TeBodyId target, TeBodyId center, double jed,
     if (vel_kms)
       vel_kms[a] = vt[a] - vc[a];
   }
-  return 0;
+  return TE_OK;
 }
 
 int te_eval_nutation(TeEph *eph, double jed, double nut_rad[2],
@@ -1780,15 +1785,15 @@ const TeConstEntry *te_const_at(const TeEph *eph, size_t index) {
 
 int te_const_find(const TeEph *eph, const char *name, double *out_value) {
   if (!eph || !eph->impl || !name)
-    return -1;
+    return TE_ERR_INVALID;
   for (uint32_t i = 0; i < eph->impl->n_consts; ++i) {
     if (strcmp(eph->impl->consts[i].name, name) == 0) {
       if (out_value)
         *out_value = eph->impl->consts[i].value;
-      return 0;
+      return TE_OK;
     }
   }
-  return -1;
+  return TE_ERR_INVALID;
 }
 
 /* ---- ID converters & diagnostic names ---- */
