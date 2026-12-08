@@ -36,6 +36,7 @@
 
 #include <errno.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -78,6 +79,30 @@ static inline TE_MAYBE_UNUSED int te_ensure_parent_dirs(const char *filepath) {
     }
   }
   return 0;
+}
+
+/*
+ * Resolve a generator CLI output path: if `out_arg` ends with ".bin", use it
+ * directly; otherwise join `out_arg` and `rel_path` as "<out_arg>/<rel_path>".
+ * Returns 0 on success, or -1 if arguments are invalid or the path overflows.
+ */
+static inline TE_MAYBE_UNUSED int te_resolve_out_path(const char *out_arg,
+                                                      const char *rel_path,
+                                                      char *out_path,
+                                                      size_t cap) {
+  if (!out_arg || !out_path || cap == 0u)
+    return -1;
+  size_t len = strlen(out_arg);
+  int is_bin = (len >= 4u && strcmp(out_arg + len - 4u, ".bin") == 0);
+  int n;
+  if (is_bin) {
+    n = snprintf(out_path, cap, "%s", out_arg);
+  } else {
+    if (!rel_path)
+      return -1;
+    n = snprintf(out_path, cap, "%s/%s", out_arg, rel_path);
+  }
+  return (n >= 0 && (size_t)n < cap) ? 0 : -1;
 }
 
 #endif /* TE441_GEN_MKDIR_H */

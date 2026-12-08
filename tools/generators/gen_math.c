@@ -105,6 +105,8 @@ int gm_state_to_equinoctial(const double pos_icrf[3], const double vel_icrf[3],
 }
 
 int gm_cholesky_factor(int n, double *A) {
+  if (n <= 0 || !A)
+    return -1;
   for (int i = 0; i < n; ++i) {
     for (int j = 0; j <= i; ++j) {
       double sum = A[(size_t)i * (size_t)n + (size_t)j];
@@ -126,6 +128,8 @@ int gm_cholesky_factor(int n, double *A) {
 }
 
 void gm_cholesky_solve(int n, const double *L, const double *b, double *x) {
+  if (n <= 0 || !L || !b || !x)
+    return;
   for (int i = 0; i < n; ++i) {
     double sum = b[i];
     const double *ri = &L[(size_t)i * (size_t)n];
@@ -375,6 +379,16 @@ int gm_fit_freq_basis_cholesky(int n_samples, const double *t_yr,
                                double *const *targets, const GmFreqBasis *fb,
                                int poly_deg, double ridge_alpha,
                                int *out_n_cols, double **out_coeffs_flat) {
+  if (n_samples <= 0 || n_targets <= 0 || poly_deg < 0 ||
+      !isfinite(ridge_alpha) || ridge_alpha < 0.0 || !t_yr || !tau ||
+      !targets || !fb || !out_n_cols || !out_coeffs_flat)
+    return -1;
+  if (fb->count < 0 || (fb->count > 0 && !fb->list))
+    return -1;
+  for (int e = 0; e < n_targets; ++e) {
+    if (!targets[e])
+      return -1;
+  }
   int n_cols = poly_deg + 1;
   for (int f = 0; f < fb->count; ++f)
     n_cols += 2 * ((int)fb->list[f].deg + 1);
@@ -482,6 +496,17 @@ int gm_eval_freq_basis_residuals(int n_samples, const double *t_yr,
       n_cols <= poly_deg || !t_yr || !tau || !targets || !fb || !coeffs_flat ||
       !out_res)
     return -1;
+  if (fb->count < 0 || (fb->count > 0 && !fb->list))
+    return -1;
+  int expected_cols = poly_deg + 1;
+  for (int f = 0; f < fb->count; ++f)
+    expected_cols += 2 * ((int)fb->list[f].deg + 1);
+  if (n_cols != expected_cols)
+    return -1;
+  for (int e = 0; e < n_eval; ++e) {
+    if (!targets[e] || !out_res[e])
+      return -1;
+  }
   int i;
 #pragma omp parallel for schedule(static)
   for (i = 0; i < n_samples; ++i) {
@@ -608,4 +633,423 @@ int gm_verify_body_vs_eph(TeEph *ref_eph, const char *gen_path,
   if (max_v) *max_v = mx_v;
   if (worst_jed) *worst_jed = wj;
   return 0;
+}
+
+int gm_fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg,
+                        double *out_c) {
+  int m = deg + 1;
+  if (n < 2 || deg < 1 || m > 20 || !tau || !y || !out_c)
+    return -1;
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0, y0 = 0.0, y1 = 0.0;
+  for (int i = 0; i < n; ++i) {
+    double u = tau[i], v = y[i];
+    s0 += 1.0;
+    s1 += u;
+    s2 += u * u;
+    y0 += v;
+    y1 += u * v;
+  }
+  double det = s0 * s2 - s1 * s1;
+  if (fabs(det) < 1e-18 || !isfinite(det))
+    return -1;
+  double c0 = (y0 * s2 - y1 * s1) / det;
+  double c1 = (s0 * y1 - s1 * y0) / det;
+
+  double ATA[20 * 20] = {0};
+  double ATb[20] = {0};
+  double c_cheb[20] = {0};
+  for (int i = 0; i < n; ++i) {
+    double u = tau[i];
+    double r = y[i] - (c0 + c1 * u);
+    double T[20];
+    T[0] = 1.0;
+    if (m > 1)
+      T[1] = u;
+    for (int p = 2; p < m; ++p)
+      T[p] = 2.0 * u * T[p - 1] - T[p - 2];
+    for (int a = 0; a < m; ++a) {
+      ATb[a] += T[a] * r;
+      for (int b = 0; b <= a; ++b)
+        ATA[a * m + b] += T[a] * T[b];
+    }
+  }
+  if (gm_cholesky_factor(m, ATA) != 0)
+    return -1;
+  gm_cholesky_solve(m, ATA, ATb, c_cheb);
+
+  /* Convert Chebyshev basis T_p(u) -> monomial basis u^k */
+  double T_prev[20] = {0}, T_curr[20] = {0}, T_next[20] = {0};
+  for (int k = 0; k < m; ++k)
+    out_c[k] = 0.0;
+  T_prev[0] = 1.0;
+  out_c[0] += c_cheb[0];
+  if (m > 1) {
+    T_curr[1] = 1.0;
+    out_c[1] += c_cheb[1];
+  }
+  for (int p = 2; p < m; ++p) {
+    for (int k = 0; k < m; ++k)
+      T_next[k] = -T_prev[k];
+    for (int k = 1; k < m; ++k)
+      T_next[k] += 2.0 * T_curr[k - 1];
+    for (int k = 0; k < m; ++k) {
+      out_c[k] += c_cheb[p] * T_next[k];
+      T_prev[k] = T_curr[k];
+      T_curr[k] = T_next[k];
+    }
+  }
+  out_c[0] += c0;
+  out_c[1] += c1;
+  return 0;
+}
+
+double gm_eval_poly(const double *c, int deg, double tau, double inv_half,
+                    double *deriv_yr) {
+  double val = 0.0, dv = 0.0;
+  double tp = 1.0, tp_prev = 0.0;
+  for (int p = 0; p <= deg; ++p) {
+    val += c[p] * tp;
+    if (deriv_yr && p > 0)
+      dv += c[p] * (double)p * tp_prev * inv_half;
+    tp_prev = tp;
+    tp *= tau;
+  }
+  if (deriv_yr)
+    *deriv_yr = dv;
+  return val;
+}
+
+int gm_delaunay_basis_init(GmDelaunayBasis *tb, int cap,
+                           const double arg_rate[5], double min_df) {
+  if (!tb || cap <= 0 || !arg_rate || !(min_df >= 0.0) || !isfinite(min_df))
+    return -1;
+  memset(tb, 0, sizeof(*tb));
+  tb->list = (MoonLibrTerm *)calloc((size_t)cap, sizeof(MoonLibrTerm));
+  if (!tb->list)
+    return -3;
+  tb->cap = cap;
+  memcpy(tb->arg_rate, arg_rate, 5u * sizeof(double));
+  tb->min_df = min_df;
+  return 0;
+}
+
+void gm_delaunay_basis_free(GmDelaunayBasis *tb) {
+  if (tb) {
+    free(tb->list);
+    memset(tb, 0, sizeof(*tb));
+  }
+}
+
+double gm_delaunay_term_freq(const GmDelaunayBasis *tb, const MoonLibrTerm *t) {
+  return (double)t->iD * tb->arg_rate[0] + (double)t->il * tb->arg_rate[1] +
+         (double)t->ilp * tb->arg_rate[2] + (double)t->iF * tb->arg_rate[3] +
+         (double)t->iW * tb->arg_rate[4] + t->extra_freq_cy_yr;
+}
+
+void gm_delaunay_basis_add(GmDelaunayBasis *tb, int iD, int il, int ilp, int iF,
+                           int iW, double extra_f, uint8_t deg) {
+  if (!tb || !tb->list || !isfinite(extra_f))
+    return;
+  int sign = 0;
+  if (iD != 0)
+    sign = (iD > 0) ? 1 : -1;
+  else if (il != 0)
+    sign = (il > 0) ? 1 : -1;
+  else if (ilp != 0)
+    sign = (ilp > 0) ? 1 : -1;
+  else if (iF != 0)
+    sign = (iF > 0) ? 1 : -1;
+  else if (iW != 0)
+    sign = (iW > 0) ? 1 : -1;
+  else if (fabs(extra_f) > 1e-12)
+    sign = (extra_f > 0.0) ? 1 : -1;
+  else
+    return;
+
+  iD *= sign;
+  il *= sign;
+  ilp *= sign;
+  iF *= sign;
+  iW *= sign;
+  extra_f *= (double)sign;
+
+  MoonLibrTerm cand;
+  cand.iD = (int8_t)iD;
+  cand.il = (int8_t)il;
+  cand.ilp = (int8_t)ilp;
+  cand.iF = (int8_t)iF;
+  cand.iW = (int8_t)iW;
+  cand.deg = deg;
+  cand.reserved = 0u;
+  cand.extra_freq_cy_yr = extra_f;
+
+  double f_c = fabs(gm_delaunay_term_freq(tb, &cand));
+  if (f_c < 1.0 / 12000.0)
+    return;
+
+  for (int i = 0; i < tb->count; ++i) {
+    double fi = fabs(gm_delaunay_term_freq(tb, &tb->list[i]));
+    if (fabs(f_c - fi) < tb->min_df) {
+      if (tb->list[i].iD == cand.iD && tb->list[i].il == cand.il &&
+          tb->list[i].ilp == cand.ilp && tb->list[i].iF == cand.iF &&
+          tb->list[i].iW == cand.iW &&
+          fabs(tb->list[i].extra_freq_cy_yr - cand.extra_freq_cy_yr) < 1e-10) {
+        if (deg > tb->list[i].deg)
+          tb->list[i].deg = deg;
+      }
+      return;
+    }
+  }
+  if (tb->count >= tb->cap)
+    return;
+  tb->list[tb->count++] = cand;
+}
+
+int gm_fit_delaunay_cholesky(int n_samples, int sample_stride,
+                             const double *t_yr, const double *tau,
+                             double *const arg_vals[5],
+                             double *const targets[3],
+                             const GmDelaunayBasis *tb, int poly_deg,
+                             double ridge_alpha, int *out_n_cols,
+                             double **out_coeffs_flat) {
+  if (n_samples <= 0 || sample_stride <= 0 || poly_deg < 0 ||
+      !isfinite(ridge_alpha) || ridge_alpha < 0.0 || !t_yr || !tau ||
+      !arg_vals || !targets || !tb || !out_n_cols || !out_coeffs_flat)
+    return -1;
+  if (tb->count < 0 || (tb->count > 0 && !tb->list))
+    return -1;
+  for (int a = 0; a < 5; ++a) {
+    if (!arg_vals[a])
+      return -1;
+  }
+  for (int e = 0; e < 3; ++e) {
+    if (!targets[e])
+      return -1;
+  }
+
+  int n_cols = poly_deg + 1;
+  for (int i = 0; i < tb->count; ++i)
+    n_cols += 2 * ((int)tb->list[i].deg + 1);
+
+  int n_use = (n_samples + sample_stride - 1) / sample_stride;
+  int *t_col_start = (int *)malloc((size_t)(tb->count + 1) * sizeof(int));
+  double *ATA =
+      (double *)calloc((size_t)n_cols * (size_t)n_cols, sizeof(double));
+  double *ATb = (double *)calloc(3u * (size_t)n_cols, sizeof(double));
+  double *coeffs_flat = (double *)calloc(3u * (size_t)n_cols, sizeof(double));
+  const int CHUNK = 4096;
+  double *col_blk =
+      (double *)malloc((size_t)n_cols * (size_t)CHUNK * sizeof(double));
+  double *y_blk = (double *)malloc(3u * (size_t)CHUNK * sizeof(double));
+  double *t_blk = (double *)malloc((size_t)CHUNK * sizeof(double));
+  double *u_blk = (double *)malloc((size_t)CHUNK * sizeof(double));
+  double *a_blk = (double *)malloc(5u * (size_t)CHUNK * sizeof(double));
+  if (!t_col_start || !ATA || !ATb || !coeffs_flat || !col_blk || !y_blk ||
+      !t_blk || !u_blk || !a_blk) {
+    free(t_col_start);
+    free(ATA);
+    free(ATb);
+    free(coeffs_flat);
+    free(col_blk);
+    free(y_blk);
+    free(t_blk);
+    free(u_blk);
+    free(a_blk);
+    return -3;
+  }
+
+  int cur = poly_deg + 1;
+  for (int f = 0; f < tb->count; ++f) {
+    t_col_start[f] = cur;
+    cur += 2 * ((int)tb->list[f].deg + 1);
+  }
+
+  for (int off = 0; off < n_use; off += CHUNK) {
+    int m_blk = n_use - off;
+    if (m_blk > CHUNK)
+      m_blk = CHUNK;
+
+    for (int k = 0; k < m_blk; ++k) {
+      int idx = (off + k) * sample_stride;
+      t_blk[k] = t_yr[idx];
+      u_blk[k] = tau[idx];
+      for (int a = 0; a < 5; ++a)
+        a_blk[(size_t)a * CHUNK + k] = arg_vals[a][idx];
+      for (int e = 0; e < 3; ++e)
+        y_blk[(size_t)e * CHUNK + k] = targets[e][idx];
+    }
+
+    for (int p = 0; p <= poly_deg; ++p) {
+      double *dst = &col_blk[(size_t)p * CHUNK];
+      if (p == 0) {
+        for (int k = 0; k < m_blk; ++k)
+          dst[k] = 1.0;
+      } else {
+        const double *prev = &col_blk[(size_t)(p - 1) * CHUNK];
+        for (int k = 0; k < m_blk; ++k)
+          dst[k] = prev[k] * u_blk[k];
+      }
+    }
+
+    int f_idx;
+#pragma omp parallel for schedule(static)
+    for (f_idx = 0; f_idx < tb->count; ++f_idx) {
+      const MoonLibrTerm *trm = &tb->list[f_idx];
+      double iD = (double)trm->iD, il = (double)trm->il, ilp = (double)trm->ilp;
+      double iF = (double)trm->iF, iW = (double)trm->iW;
+      double w_ex = GM_TWO_PI * trm->extra_freq_cy_yr;
+      int base_c = t_col_start[f_idx];
+      uint8_t deg = trm->deg;
+
+      double *c0 = &col_blk[(size_t)base_c * CHUNK];
+      double *s0 = &col_blk[(size_t)(base_c + 1) * CHUNK];
+      const double *aD = &a_blk[0 * CHUNK];
+      const double *al = &a_blk[1 * CHUNK];
+      const double *alp = &a_blk[2 * CHUNK];
+      const double *aF = &a_blk[3 * CHUNK];
+      const double *aW = &a_blk[4 * CHUNK];
+
+      for (int k = 0; k < m_blk; ++k) {
+        double ang = iD * aD[k] + il * al[k] + ilp * alp[k] + iF * aF[k] +
+                     iW * aW[k] + w_ex * t_blk[k];
+        c0[k] = cos(ang);
+        s0[k] = sin(ang);
+      }
+      for (uint8_t m = 1; m <= deg; ++m) {
+        const double *pc =
+            &col_blk[(size_t)(base_c + 2 * (int)(m - 1)) * CHUNK];
+        const double *ps =
+            &col_blk[(size_t)(base_c + 2 * (int)(m - 1) + 1) * CHUNK];
+        double *nc = &col_blk[(size_t)(base_c + 2 * (int)m) * CHUNK];
+        double *ns = &col_blk[(size_t)(base_c + 2 * (int)m + 1) * CHUNK];
+        for (int k = 0; k < m_blk; ++k) {
+          nc[k] = pc[k] * u_blk[k];
+          ns[k] = ps[k] * u_blk[k];
+        }
+      }
+    }
+
+    int r_idx;
+#pragma omp parallel for schedule(dynamic, 16)
+    for (r_idx = 0; r_idx < n_cols; ++r_idx) {
+      const double *vr = &col_blk[(size_t)r_idx * CHUNK];
+      for (int e = 0; e < 3; ++e) {
+        const double *ye = &y_blk[(size_t)e * CHUNK];
+        double s = 0.0;
+        for (int k = 0; k < m_blk; ++k)
+          s += vr[k] * ye[k];
+        ATb[(size_t)e * (size_t)n_cols + (size_t)r_idx] += s;
+      }
+      double *ar = &ATA[(size_t)r_idx * (size_t)n_cols];
+      int c = 0;
+      for (; c + 3 <= r_idx; c += 4) {
+        const double *v0 = &col_blk[(size_t)(c + 0) * CHUNK];
+        const double *v1 = &col_blk[(size_t)(c + 1) * CHUNK];
+        const double *v2 = &col_blk[(size_t)(c + 2) * CHUNK];
+        const double *v3 = &col_blk[(size_t)(c + 3) * CHUNK];
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (int k = 0; k < m_blk; ++k) {
+          double rv = vr[k];
+          s0 += rv * v0[k];
+          s1 += rv * v1[k];
+          s2 += rv * v2[k];
+          s3 += rv * v3[k];
+        }
+        ar[c + 0] += s0;
+        ar[c + 1] += s1;
+        ar[c + 2] += s2;
+        ar[c + 3] += s3;
+      }
+      for (; c <= r_idx; ++c) {
+        const double *vc = &col_blk[(size_t)c * CHUNK];
+        double s = 0.0;
+        for (int k = 0; k < m_blk; ++k)
+          s += vr[k] * vc[k];
+        ar[c] += s;
+      }
+    }
+  }
+
+  free(t_col_start);
+  free(col_blk);
+  free(y_blk);
+  free(t_blk);
+  free(u_blk);
+  free(a_blk);
+
+  for (int r = poly_deg + 1; r < n_cols; ++r)
+    ATA[(size_t)r * (size_t)n_cols + (size_t)r] += ridge_alpha;
+
+  int rc = gm_cholesky_factor(n_cols, ATA);
+  if (rc == 0) {
+    for (int e = 0; e < 3; ++e) {
+      gm_cholesky_solve(n_cols, ATA, &ATb[(size_t)e * (size_t)n_cols],
+                        &coeffs_flat[(size_t)e * (size_t)n_cols]);
+    }
+  }
+  free(ATA);
+  free(ATb);
+  if (rc != 0) {
+    free(coeffs_flat);
+    return -1;
+  }
+  *out_n_cols = n_cols;
+  *out_coeffs_flat = coeffs_flat;
+  return 0;
+}
+
+int gm_prune_equinoctial_basis(GmFreqBasis *fb, int poly_deg, int n_cols,
+                               const double *coeffs_flat, double a_ref_au,
+                               double thresh_km) {
+  if (!fb || poly_deg < 0 || !coeffs_flat || !(a_ref_au > 0.0) ||
+      !isfinite(a_ref_au) || !(thresh_km >= 0.0) || !isfinite(thresh_km))
+    return -1;
+  if (fb->count < 0 || (fb->count > 0 && !fb->list))
+    return -1;
+  int expected_cols = poly_deg + 1;
+  for (int f = 0; f < fb->count; ++f)
+    expected_cols += 2 * ((int)fb->list[f].deg + 1);
+  if (n_cols != expected_cols)
+    return -1;
+
+  double a_ref_km = a_ref_au * GM_AU_KM;
+  int kept = 0;
+  int col = poly_deg + 1;
+  for (int f = 0; f < fb->count; ++f) {
+    uint32_t deg = fb->list[f].deg;
+    int best_deg = -1;
+    for (uint32_t m = 0; m <= deg; ++m) {
+      double c_a = hypot(coeffs_flat[(size_t)0 * (size_t)n_cols + (size_t)col],
+                         coeffs_flat[(size_t)0 * (size_t)n_cols + (size_t)col + 1]) *
+                   GM_AU_KM;
+      double c_lam =
+          hypot(coeffs_flat[(size_t)1 * (size_t)n_cols + (size_t)col],
+                coeffs_flat[(size_t)1 * (size_t)n_cols + (size_t)col + 1]) *
+          GM_DEG_TO_RAD * a_ref_km;
+      double c_k = hypot(coeffs_flat[(size_t)2 * (size_t)n_cols + (size_t)col],
+                         coeffs_flat[(size_t)2 * (size_t)n_cols + (size_t)col + 1]) *
+                   a_ref_km;
+      double c_h = hypot(coeffs_flat[(size_t)3 * (size_t)n_cols + (size_t)col],
+                         coeffs_flat[(size_t)3 * (size_t)n_cols + (size_t)col + 1]) *
+                   a_ref_km;
+      double c_q = hypot(coeffs_flat[(size_t)4 * (size_t)n_cols + (size_t)col],
+                         coeffs_flat[(size_t)4 * (size_t)n_cols + (size_t)col + 1]) *
+                   2.0 * a_ref_km;
+      double c_p = hypot(coeffs_flat[(size_t)5 * (size_t)n_cols + (size_t)col],
+                         coeffs_flat[(size_t)5 * (size_t)n_cols + (size_t)col + 1]) *
+                   2.0 * a_ref_km;
+      double imp = sqrt(c_a * c_a + c_lam * c_lam + c_k * c_k + c_h * c_h +
+                        c_q * c_q + c_p * c_p);
+      if (imp >= thresh_km)
+        best_deg = (int)m;
+      col += 2;
+    }
+    if (best_deg >= 0) {
+      fb->list[kept] = fb->list[f];
+      fb->list[kept].deg = (uint32_t)best_deg;
+      kept++;
+    }
+  }
+  fb->count = kept;
+  return kept;
 }

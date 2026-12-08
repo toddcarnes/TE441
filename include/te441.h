@@ -164,10 +164,14 @@ int te_open(const char *path, TeLoadMode mode, TeEph *eph);
 /*
  * Open an ephemeris directly from a caller-owned memory buffer containing any
  * supported format (TE441c, TE441p, standalone Chebyshev/Poisson, or JPL DE).
- *   - In TE_LOAD_STREAM mode (or for JPL DE buffers), `buf` must remain valid
- *     and unmodified until te_close(eph) is called.
- *   - In TE_LOAD_MEMORY mode (and for all Poisson payloads), data is copied
- *     into internal allocations and `buf` may be freed after te_open_memory().
+ *   - Whenever `eph->info.in_memory == 0` (which applies in TE_LOAD_STREAM
+ *     mode, for JPL DE buffers, and in TE_LOAD_AUTO mode for Chebyshev buffers
+ *     larger than 64 MB), `buf` is read directly without copying and must
+ *     remain valid and unmodified until te_close(eph) is called.
+ *   - Whenever `eph->info.in_memory != 0` (TE_LOAD_MEMORY for native payloads,
+ *     all Poisson payloads, and TE_LOAD_AUTO for Chebyshev buffers <= 64 MB),
+ *     data is copied into internal allocations and `buf` may be freed after
+ *     te_open_memory() returns.
  * Returns TE_OK (0) on success, or the same negative TeStatus codes as te_open().
  */
 int te_open_memory(const void *buf, size_t size, TeLoadMode mode, TeEph *eph);

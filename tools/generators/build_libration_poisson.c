@@ -87,203 +87,6 @@
 typedef ArgPoisHdr   LibrPoissonHeader;
 typedef MoonLibrTerm LibrPoissonTerm;
 
-/* Fit a 1D secular polynomial in normalized time tau via least squares (Chebyshev-orthogonalized). */
-static int fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg, double *out_c) {
-    int m = deg + 1;
-    if (n < 2 || deg < 1 || m > 20 || !tau || !y || !out_c)
-        return -1;
-    double s0 = 0.0, s1 = 0.0, s2 = 0.0, y0 = 0.0, y1 = 0.0;
-    for (int i = 0; i < n; ++i) {
-        double u = tau[i], v = y[i];
-        s0 += 1.0; s1 += u; s2 += u * u; y0 += v; y1 += u * v;
-    }
-    double det = s0 * s2 - s1 * s1;
-    if (fabs(det) < 1e-18 || !isfinite(det))
-        return -1;
-    double c0 = (y0 * s2 - y1 * s1) / det, c1 = (s0 * y1 - s1 * y0) / det;
-    double ATA[20 * 20] = {0}, ATb[20] = {0}, c_cheb[20] = {0};
-    for (int i = 0; i < n; ++i) {
-        double u = tau[i], r = y[i] - (c0 + c1 * u), T[20];
-        T[0] = 1.0; if (m > 1) T[1] = u;
-        for (int p = 2; p < m; ++p) T[p] = 2.0 * u * T[p - 1] - T[p - 2];
-        for (int a = 0; a < m; ++a) {
-            ATb[a] += T[a] * r;
-            for (int b = 0; b <= a; ++b) ATA[a * m + b] += T[a] * T[b];
-        }
-    }
-    if (gm_cholesky_factor(m, ATA) != 0)
-        return -1;
-    gm_cholesky_solve(m, ATA, ATb, c_cheb);
-
-    double Tp[20] = {0}, Tc[20] = {0}, Tn[20] = {0};
-    for (int k = 0; k < m; ++k) out_c[k] = 0.0;
-    Tp[0] = 1.0; out_c[0] += c_cheb[0];
-    if (m > 1) { Tc[1] = 1.0; out_c[1] += c_cheb[1]; }
-    for (int p = 2; p < m; ++p) {
-        for (int k = 0; k < m; ++k) Tn[k] = -Tp[k];
-        for (int k = 1; k < m; ++k) Tn[k] += 2.0 * Tc[k - 1];
-        for (int k = 0; k < m; ++k) { out_c[k] += c_cheb[p] * Tn[k]; Tp[k] = Tc[k]; Tc[k] = Tn[k]; }
-    }
-    out_c[0] += c0; out_c[1] += c1;
-    return 0;
-}
-
-/* Evaluate a secular polynomial in tau and optional analytical derivative d/dt_yr. */
-static double eval_poly(const double *c, int deg, double tau, double inv_half, double *deriv_yr) {
-    double val = 0.0, dv = 0.0, tp = 1.0, tp_prev = 0.0;
-    for (int p = 0; p <= deg; ++p) {
-        val += c[p] * tp;
-        if (deriv_yr && p > 0) dv += c[p] * (double)p * tp_prev * inv_half;
-        tp_prev = tp; tp *= tau;
-    }
-    if (deriv_yr) *deriv_yr = dv;
-    return val;
-}
-
-typedef struct {
-    LibrPoissonTerm list[MAX_TERMS];
-    int count;
-    double arg_rate[5];
-    double min_df;
-} TermBasis;
-
-/* Compute the approximate linear frequency (cycles/yr) of a Delaunay multi-index term. */
-static double term_freq(const TermBasis *tb, const LibrPoissonTerm *t) {
-    return (double)t->iD*tb->arg_rate[0] + (double)t->il*tb->arg_rate[1]
-         + (double)t->ilp*tb->arg_rate[2] + (double)t->iF*tb->arg_rate[3]
-         + (double)t->iW*tb->arg_rate[4] + t->extra_freq_cy_yr;
-}
-
-/* Add a candidate periodic term/frequency if within band limits and Rayleigh-separated from existing lines. */
-static void add_term(TermBasis *tb, int iD, int il, int ilp, int iF, int iW, double ex, uint8_t deg) {
-    int sign = 0;
-    if (iD != 0) sign = (iD > 0) ? 1 : -1;
-    else if (il != 0) sign = (il > 0) ? 1 : -1;
-    else if (ilp != 0) sign = (ilp > 0) ? 1 : -1;
-    else if (iF != 0) sign = (iF > 0) ? 1 : -1;
-    else if (iW != 0) sign = (iW > 0) ? 1 : -1;
-    else if (fabs(ex) > 1e-12) sign = (ex > 0.0) ? 1 : -1;
-    else return;
-    iD *= sign; il *= sign; ilp *= sign; iF *= sign; iW *= sign; ex *= (double)sign;
-
-    LibrPoissonTerm cand = { (int8_t)iD, (int8_t)il, (int8_t)ilp, (int8_t)iF, (int8_t)iW, deg, 0u, ex };
-    double f_c = fabs(term_freq(tb, &cand));
-    if (f_c < 1.0 / 12000.0) return;
-
-    for (int i = 0; i < tb->count; ++i) {
-        double fi = fabs(term_freq(tb, &tb->list[i]));
-        if (fabs(f_c - fi) < tb->min_df) {
-            if (tb->list[i].iD == cand.iD && tb->list[i].il == cand.il &&
-                tb->list[i].ilp == cand.ilp && tb->list[i].iF == cand.iF &&
-                tb->list[i].iW == cand.iW && fabs(tb->list[i].extra_freq_cy_yr - cand.extra_freq_cy_yr) < 1e-10) {
-                if (deg > tb->list[i].deg) tb->list[i].deg = deg;
-            }
-            return;
-        }
-    }
-    if (tb->count >= MAX_TERMS) return;
-    tb->list[tb->count++] = cand;
-}
-
-/* Assemble and solve the ridge-regularized multi-target normal equations (X^T X + alpha*I) C = X^T Y. */
-static int fit_libr_cholesky(int n_samples, int stride,
-                             const double *t_yr, const double *tau,
-                             double *arg_vals[5], double *targets[3],
-                             const TermBasis *tb, int poly_deg,
-                             int *out_n_cols, double **out_coeffs) {
-    int n_cols = poly_deg + 1;
-    for (int i = 0; i < tb->count; ++i) n_cols += 2 * ((int)tb->list[i].deg + 1);
-    int n_use = (n_samples + stride - 1) / stride;
-    int *starts = (int *)malloc((size_t)(tb->count + 1) * sizeof(int));
-    double *ATA = (double *)calloc((size_t)n_cols * n_cols, sizeof(double));
-    double *ATb = (double *)calloc(3u * n_cols, sizeof(double));
-    double *coeffs = (double *)calloc(3u * n_cols, sizeof(double));
-    const int CHUNK = 4096;
-    double *col_blk = (double *)malloc((size_t)n_cols * CHUNK * sizeof(double));
-    double *y_blk   = (double *)malloc(3u * CHUNK * sizeof(double));
-    double *t_blk   = (double *)malloc(CHUNK * sizeof(double));
-    double *u_blk   = (double *)malloc(CHUNK * sizeof(double));
-    double *a_blk   = (double *)malloc(5u * CHUNK * sizeof(double));
-    if (!starts || !ATA || !ATb || !coeffs || !col_blk || !y_blk || !t_blk || !u_blk || !a_blk) {
-        free(starts); free(ATA); free(ATb); free(coeffs);
-        free(col_blk); free(y_blk); free(t_blk); free(u_blk); free(a_blk);
-        return -1;
-    }
-    int cur = poly_deg + 1;
-    for (int f = 0; f < tb->count; ++f) { starts[f] = cur; cur += 2 * ((int)tb->list[f].deg + 1); }
-
-    for (int off = 0; off < n_use; off += CHUNK) {
-        int m_blk = n_use - off; if (m_blk > CHUNK) m_blk = CHUNK;
-        for (int k = 0; k < m_blk; ++k) {
-            int idx = (off + k) * stride;
-            t_blk[k] = t_yr[idx]; u_blk[k] = tau[idx];
-            for (int a = 0; a < 5; ++a) a_blk[(size_t)a * CHUNK + k] = arg_vals[a][idx];
-            for (int e = 0; e < 3; ++e) y_blk[(size_t)e * CHUNK + k] = targets[e][idx];
-        }
-        for (int p = 0; p <= poly_deg; ++p) {
-            double *dst = &col_blk[(size_t)p * CHUNK];
-            if (p == 0) for (int k = 0; k < m_blk; ++k) dst[k] = 1.0;
-            else { const double *pr = &col_blk[(size_t)(p-1) * CHUNK]; for (int k = 0; k < m_blk; ++k) dst[k] = pr[k] * u_blk[k]; }
-        }
-        int fi;
-        #pragma omp parallel for schedule(static)
-        for (fi = 0; fi < tb->count; ++fi) {
-            const LibrPoissonTerm *trm = &tb->list[fi];
-            double iD = trm->iD, il = trm->il, ilp = trm->ilp, iF = trm->iF, iW = trm->iW;
-            double w_ex = TWO_PI * trm->extra_freq_cy_yr;
-            int bc = starts[fi];
-            double *c0 = &col_blk[(size_t)bc * CHUNK], *s0 = &col_blk[(size_t)(bc+1) * CHUNK];
-            for (int k = 0; k < m_blk; ++k) {
-                double ang = iD*a_blk[0*CHUNK+k] + il*a_blk[1*CHUNK+k] + ilp*a_blk[2*CHUNK+k]
-                           + iF*a_blk[3*CHUNK+k] + iW*a_blk[4*CHUNK+k] + w_ex*t_blk[k];
-                c0[k] = cos(ang); s0[k] = sin(ang);
-            }
-            for (uint8_t m = 1; m <= trm->deg; ++m) {
-                const double *pc = &col_blk[(size_t)(bc+2*(m-1))*CHUNK], *ps = &col_blk[(size_t)(bc+2*(m-1)+1)*CHUNK];
-                double *nc = &col_blk[(size_t)(bc+2*m)*CHUNK], *ns = &col_blk[(size_t)(bc+2*m+1)*CHUNK];
-                for (int k = 0; k < m_blk; ++k) { nc[k] = pc[k] * u_blk[k]; ns[k] = ps[k] * u_blk[k]; }
-            }
-        }
-        int ri;
-        #pragma omp parallel for schedule(dynamic, 16)
-        for (ri = 0; ri < n_cols; ++ri) {
-            const double *vr = &col_blk[(size_t)ri * CHUNK];
-            for (int e = 0; e < 3; ++e) {
-                const double *ye = &y_blk[(size_t)e * CHUNK];
-                double s = 0.0; for (int k = 0; k < m_blk; ++k) s += vr[k] * ye[k];
-                ATb[(size_t)e * n_cols + ri] += s;
-            }
-            double *ar = &ATA[(size_t)ri * n_cols];
-            int c = 0;
-            for (; c + 3 <= ri; c += 4) {
-                const double *v0 = &col_blk[(size_t)(c+0)*CHUNK], *v1 = &col_blk[(size_t)(c+1)*CHUNK];
-                const double *v2 = &col_blk[(size_t)(c+2)*CHUNK], *v3 = &col_blk[(size_t)(c+3)*CHUNK];
-                double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-                for (int k = 0; k < m_blk; ++k) {
-                    double rv = vr[k]; s0 += rv*v0[k]; s1 += rv*v1[k]; s2 += rv*v2[k]; s3 += rv*v3[k];
-                }
-                ar[c+0] += s0; ar[c+1] += s1; ar[c+2] += s2; ar[c+3] += s3;
-            }
-            for (; c <= ri; ++c) {
-                const double *vc = &col_blk[(size_t)c * CHUNK];
-                double s = 0.0; for (int k = 0; k < m_blk; ++k) s += vr[k] * vc[k];
-                ar[c] += s;
-            }
-        }
-    }
-    free(starts); free(col_blk); free(y_blk); free(t_blk); free(u_blk); free(a_blk);
-
-    for (int r = poly_deg + 1; r < n_cols; ++r) ATA[(size_t)r * n_cols + r] += RIDGE_ALPHA;
-    int rc = gm_cholesky_factor(n_cols, ATA);
-    if (rc == 0) {
-        for (int e = 0; e < 3; ++e) gm_cholesky_solve(n_cols, ATA, &ATb[(size_t)e*n_cols], &coeffs[(size_t)e*n_cols]);
-    }
-    free(ATA); free(ATb);
-    if (rc != 0) { free(coeffs); return -1; }
-    *out_n_cols = n_cols; *out_coeffs = coeffs;
-    return 0;
-}
-
 typedef struct { double amp; double freq; } Peak;
 /* qsort comparator ordering candidate spectral peaks by descending amplitude. */
 static int cmp_peak(const void *a, const void *b) {
@@ -335,8 +138,8 @@ static double refine_peak_freq(int n_use, int stride, const double *t_yr, const 
 /* Scan residual spectra for unmodeled slow/free-mode beats and append refined frequencies to the basis. */
 static int hunt_peaks(int n_samples, int stride, const double *t_yr, const double *tau,
                       double *arg_vals[5], double *targets[3],
-                      const TermBasis *tb_fit, int poly_deg, int n_cols, const double *coeffs,
-                      double span_yr, TermBasis *tb_out) {
+                      const GmDelaunayBasis *tb_fit, int poly_deg, int n_cols, const double *coeffs,
+                      double span_yr, GmDelaunayBasis *tb_out) {
     int n_use = (n_samples + stride - 1) / stride;
     double *res[3] = {NULL, NULL, NULL};
     for (int e = 0; e < 3; ++e) res[e] = (double *)malloc((size_t)n_use * sizeof(double));
@@ -418,16 +221,16 @@ static int hunt_peaks(int n_samples, int stride, const double *t_yr, const doubl
             }
             uint8_t deg = (a_ref >= 1.0) ? 5u : ((a_ref >= 0.25) ? 3u : 1u);
             int prev = tb_out->count;
-            add_term(tb_out, 0, 0, 0, 0, 1, f_ref, deg);
+            gm_delaunay_basis_add(tb_out, 0, 0, 0, 0, 1, f_ref, deg);
             if (tb_out->count > prev) {
                 added++;
                 if (a_ref >= 0.40) {
-                    add_term(tb_out, 0, 0, 0, -1, 2, f_ref, 3u); /* W1 + f_ref + Omega */
-                    add_term(tb_out, 0, 0, 0,  1, 0, f_ref, 3u); /* W1 + f_ref - Omega */
-                    add_term(tb_out, 0, 0, 0, -2, 3, f_ref, 2u); /* W1 + f_ref + 2*Omega */
-                    add_term(tb_out, 0, 0, 0,  2,-1, f_ref, 2u); /* W1 + f_ref - 2*Omega */
-                    add_term(tb_out, 0, 1, 0,  0, 1, f_ref, 1u); /* W1 + f_ref + l */
-                    add_term(tb_out, 0,-1, 0,  0, 1, f_ref, 1u); /* W1 + f_ref - l */
+                    gm_delaunay_basis_add(tb_out, 0, 0, 0, -1, 2, f_ref, 3u); /* W1 + f_ref + Omega */
+                    gm_delaunay_basis_add(tb_out, 0, 0, 0,  1, 0, f_ref, 3u); /* W1 + f_ref - Omega */
+                    gm_delaunay_basis_add(tb_out, 0, 0, 0, -2, 3, f_ref, 2u); /* W1 + f_ref + 2*Omega */
+                    gm_delaunay_basis_add(tb_out, 0, 0, 0,  2,-1, f_ref, 2u); /* W1 + f_ref - 2*Omega */
+                    gm_delaunay_basis_add(tb_out, 0, 1, 0,  0, 1, f_ref, 1u); /* W1 + f_ref + l */
+                    gm_delaunay_basis_add(tb_out, 0,-1, 0,  0, 1, f_ref, 1u); /* W1 + f_ref - l */
                 }
             }
         }
@@ -459,7 +262,7 @@ static int hunt_peaks(int n_samples, int stride, const double *t_yr, const doubl
         }
         free(amps);
         qsort(pks, (size_t)np, sizeof(Peak), cmp_peak);
-        printf("Top Band-A (0.0001..1.0 cy/yr) peaks (total %d local maxima >= 0.06\"):\n", np);
+        printf("Top Band-A (0.0001..0.500 cy/yr) peaks (total %d local maxima >= 0.06\"):\n", np);
         int added = 0;
         for (int i = 0; i < np && added < 55; ++i) {
             double f_ref = refine_peak_freq(n_use, stride, t_yr, arg_vals[4], res, 0, pks[i].freq, df);
@@ -469,14 +272,14 @@ static int hunt_peaks(int n_samples, int stride, const double *t_yr, const doubl
             }
             uint8_t deg = (a_ref >= 1.0) ? 4u : ((a_ref >= 0.25) ? 2u : 1u);
             int prev = tb_out->count;
-            add_term(tb_out, 0, 0, 0, 0, 0, f_ref, deg);
+            gm_delaunay_basis_add(tb_out, 0, 0, 0, 0, 0, f_ref, deg);
             if (tb_out->count > prev) {
                 added++;
                 if (a_ref >= 0.30) {
-                    add_term(tb_out, 0, 0, 0, -1, 1,  f_ref, 1u);
-                    add_term(tb_out, 0, 0, 0,  1,-1,  f_ref, 1u);
-                    add_term(tb_out, 0, 1, 0,  0, 0,  f_ref, 0u);
-                    add_term(tb_out, 0,-1, 0,  0, 0,  f_ref, 0u);
+                    gm_delaunay_basis_add(tb_out, 0, 0, 0, -1, 1,  f_ref, 1u);
+                    gm_delaunay_basis_add(tb_out, 0, 0, 0,  1,-1,  f_ref, 1u);
+                    gm_delaunay_basis_add(tb_out, 0, 1, 0,  0, 0,  f_ref, 0u);
+                    gm_delaunay_basis_add(tb_out, 0,-1, 0,  0, 0,  f_ref, 0u);
                 }
             }
         }
@@ -500,6 +303,15 @@ int main(int argc, char **argv) {
     double *t_yr = NULL, *tau = NULL, *coeffs = NULL;
     double *arg_vals[5] = {NULL, NULL, NULL, NULL, NULL};
     double *targets[3] = {NULL, NULL, NULL};
+    GmDelaunayBasis tb = {0}, pruned = {0}, final_tb = {0};
+
+    if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
+        fprintf(stderr, "ERROR: failed to open %s\n", eph_path);
+        goto cleanup;
+    }
+
+    double t_start = eph.info.t_start, t_end = eph.info.t_end, t_mid = 0.5*(t_start + t_end);
+    double t_half_yr = 0.5*(t_end - t_start) / JULIAN_YEAR, span = t_end - t_start;
 
     /* 1. Read exact DE441 degree-12 (D, l, l', F, W1) polynomials from moon_poisson.bin */
     double arg_poly[N_ARG_POLYS * (ARG_POLY_DEG + 1)];
@@ -510,20 +322,13 @@ int main(int argc, char **argv) {
         ArgPoisHdr mh;
         if (fread(&mh, sizeof(mh), 1, mf) != 1 || memcmp(mh.magic, "MOONPOIS", 8) != 0 ||
             mh.arg_poly_deg != ARG_POLY_DEG ||
+            mh.t_start != t_start || mh.t_end != t_end ||
             fread(arg_poly, sizeof(double), 5u * (size_t)ap_stride, mf) != 5u * (size_t)ap_stride) {
-            fprintf(stderr, "Failed to read moon_poisson.bin header/polys\n");
+            fprintf(stderr, "Failed to read matching moon_poisson.bin header/polys\n");
             fclose(mf); goto cleanup;
         }
         fclose(mf);
     }
-
-    if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
-        fprintf(stderr, "ERROR: failed to open %s\n", eph_path);
-        goto cleanup;
-    }
-
-    double t_start = eph.info.t_start, t_end = eph.info.t_end, t_mid = 0.5*(t_start + t_end);
-    double t_half_yr = 0.5*(t_end - t_start) / JULIAN_YEAR, span = t_end - t_start;
 
     /* 2. Fit smooth degree-12 Chebyshev-orthogonal trend polynomial to unwrapped psi(t) */
     printf("Step 1: Extracting smooth degree-%d trend for unwrapped psi(t)...\n", ARG_POLY_DEG);
@@ -544,7 +349,7 @@ int main(int argc, char **argv) {
         ptau[i] = ((jed - t_mid) / JULIAN_YEAR) / t_half_yr;
         pval[i] = lv[2];
     }
-    if (fit_poly_1d_cheb(n_psi, ptau, pval, ARG_POLY_DEG, &arg_poly[5 * ap_stride]) != 0) {
+    if (gm_fit_poly_1d_cheb(n_psi, ptau, pval, ARG_POLY_DEG, &arg_poly[5 * ap_stride]) != 0) {
         fprintf(stderr, "ERROR: fit_poly_1d_cheb failed in Step 1\n");
         goto cleanup;
     }
@@ -579,8 +384,8 @@ int main(int argc, char **argv) {
                      t_start + (((double)i + u) / (double)N_FIT_SAMPLES) * span);
         t_yr[i] = (jed - t_mid) / JULIAN_YEAR;
         tau[i]  = t_yr[i] / t_half_yr;
-        for (int a = 0; a < 5; ++a) arg_vals[a][i] = eval_poly(&arg_poly[a * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
-        double psi_tr = eval_poly(&arg_poly[5 * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
+        for (int a = 0; a < 5; ++a) arg_vals[a][i] = gm_eval_poly(&arg_poly[a * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
+        double psi_tr = gm_eval_poly(&arg_poly[5 * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
 
         double lv[3];
         if (te_eval_libration(&eph, jed, lv, NULL) != 0) {
@@ -593,65 +398,71 @@ int main(int argc, char **argv) {
     }
 
     /* 4. Build collinearity-free Cassini + Delaunay + planetary basis */
-    TermBasis tb; tb.count = 0; tb.min_df = 1.0 / 32000.0;
+    double d_rates[5];
     for (int a = 0; a < 5; ++a) {
-        eval_poly(&arg_poly[a * ap_stride], ARG_POLY_DEG, 0.0, 1.0/t_half_yr, &tb.arg_rate[a]);
-        tb.arg_rate[a] /= TWO_PI;
+        gm_eval_poly(&arg_poly[a * ap_stride], ARG_POLY_DEG, 0.0, 1.0/t_half_yr, &d_rates[a]);
+        d_rates[a] /= TWO_PI;
+    }
+    if (gm_delaunay_basis_init(&tb, MAX_TERMS, d_rates, 1.0 / 32000.0) != 0 ||
+        gm_delaunay_basis_init(&pruned, MAX_TERMS, d_rates, 1.0 / 32000.0) != 0 ||
+        gm_delaunay_basis_init(&final_tb, MAX_TERMS, d_rates, 1.0 / 32000.0) != 0) {
+        fprintf(stderr, "ERROR: out of memory allocating Libration Delaunay basis\n");
+        goto cleanup;
     }
 
     /* Primary Cassini / nodal harmonics (Omega = W1 - F, huge ~20,000" in phi & psi, ~7,200" in theta!)
      * Note: phi, theta are in FIXED ICRF equator, so Omega (sidereal!) is the exact primary frequency! */
-    for (int k = 1; k <= 5; ++k) add_term(&tb, 0, 0, 0, -k, k, 0.0, (k <= 3) ? 6u : 4u); /* k * Omega */
+    for (int k = 1; k <= 5; ++k) gm_delaunay_basis_add(&tb, 0, 0, 0, -k, k, 0.0, (k <= 3) ? 6u : 4u); /* k * Omega */
     /* Cross terms of Omega with l, 2F, 2D, l' */
     for (int k = -3; k <= 3; ++k) {
         if (k == 0) continue;
-        add_term(&tb, 0,  1, 0, -k, k, 0.0, 3u); /* l + k*Omega */
-        add_term(&tb, 0, -1, 0, -k, k, 0.0, 3u); /* -l + k*Omega */
-        add_term(&tb, 0,  0, 1, -k, k, 0.0, 3u); /* l' + k*Omega */
-        add_term(&tb, 0,  0,-1, -k, k, 0.0, 3u); /* -l' + k*Omega */
-        add_term(&tb, 2,  0, 0, -k, k, 0.0, 3u); /* 2D + k*Omega */
-        add_term(&tb, 2, -1, 0, -k, k, 0.0, 3u); /* 2D-l + k*Omega */
-        add_term(&tb, 0,  0, 0, 2-k, k, 0.0, 3u); /* 2F + k*Omega */
-        add_term(&tb, 0,  0, 0, 1-k, k, 0.0, 3u); /* F + k*Omega */
-        add_term(&tb, 2,  0, 0,-2-k, k, 0.0, 3u); /* 2D-2F + k*Omega */
-        add_term(&tb, 2, -2, 0, -k, k, 0.0, 2u); /* 2D-2l + k*Omega */
-        add_term(&tb, 0,  2, 0, -k, k, 0.0, 2u); /* 2l + k*Omega */
-        add_term(&tb, 0,  2, 0,-2-k, k, 0.0, 3u); /* 2l-2F + k*Omega (3-yr perigee-node beat!) */
-        add_term(&tb, 0,  1, 0,-1-k, k, 0.0, 2u); /* l-F + k*Omega */
-        add_term(&tb, 0,  1, 0, 1-k, k, 0.0, 2u); /* l+F + k*Omega */
-        add_term(&tb, 0, -1, 0,  -k, 2+k, 0.0, 3u); /* 2*W1 - l + k*Omega (~3.7"!) */
-        add_term(&tb, 0,  1, 0,  -k, 2+k, 0.0, 2u); /* 2*W1 + l + k*Omega */
-        add_term(&tb, 0,  0, 0,  -k, 1+k, 0.0, 3u); /* W1 + k*Omega */
-        add_term(&tb, 0, -1, 0,  -k, 1+k, 0.0, 2u); /* W1 - l + k*Omega */
-        add_term(&tb, 0,  1, 0,  -k, 1+k, 0.0, 2u); /* W1 + l + k*Omega */
-        add_term(&tb, 0,  0, 1,  -k, 1+k, 0.0, 2u); /* W1 + l' + k*Omega */
-        add_term(&tb, 0,  0,-1,  -k, 1+k, 0.0, 2u); /* W1 - l' + k*Omega */
-        add_term(&tb, 2,  0, 0,  -k, 1+k, 0.0, 2u); /* W1 + 2D + k*Omega */
-        add_term(&tb,-2,  0, 0,  -k, 1+k, 0.0, 2u); /* W1 - 2D + k*Omega */
-        add_term(&tb, 2, -1, 0,  -k, 1+k, 0.0, 2u); /* W1 + 2D-l + k*Omega */
-        add_term(&tb,-2,  1, 0,  -k, 1+k, 0.0, 2u); /* W1 - 2D+l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  1, 0, -k, k, 0.0, 3u); /* l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0, -1, 0, -k, k, 0.0, 3u); /* -l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  0, 1, -k, k, 0.0, 3u); /* l' + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  0,-1, -k, k, 0.0, 3u); /* -l' + k*Omega */
+        gm_delaunay_basis_add(&tb, 2,  0, 0, -k, k, 0.0, 3u); /* 2D + k*Omega */
+        gm_delaunay_basis_add(&tb, 2, -1, 0, -k, k, 0.0, 3u); /* 2D-l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  0, 0, 2-k, k, 0.0, 3u); /* 2F + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  0, 0, 1-k, k, 0.0, 3u); /* F + k*Omega */
+        gm_delaunay_basis_add(&tb, 2,  0, 0,-2-k, k, 0.0, 3u); /* 2D-2F + k*Omega */
+        gm_delaunay_basis_add(&tb, 2, -2, 0, -k, k, 0.0, 2u); /* 2D-2l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  2, 0, -k, k, 0.0, 2u); /* 2l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  2, 0,-2-k, k, 0.0, 3u); /* 2l-2F + k*Omega (3-yr perigee-node beat!) */
+        gm_delaunay_basis_add(&tb, 0,  1, 0,-1-k, k, 0.0, 2u); /* l-F + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  1, 0, 1-k, k, 0.0, 2u); /* l+F + k*Omega */
+        gm_delaunay_basis_add(&tb, 0, -1, 0,  -k, 2+k, 0.0, 3u); /* 2*W1 - l + k*Omega (~3.7"!) */
+        gm_delaunay_basis_add(&tb, 0,  1, 0,  -k, 2+k, 0.0, 2u); /* 2*W1 + l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  0, 0,  -k, 1+k, 0.0, 3u); /* W1 + k*Omega */
+        gm_delaunay_basis_add(&tb, 0, -1, 0,  -k, 1+k, 0.0, 2u); /* W1 - l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  1, 0,  -k, 1+k, 0.0, 2u); /* W1 + l + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  0, 1,  -k, 1+k, 0.0, 2u); /* W1 + l' + k*Omega */
+        gm_delaunay_basis_add(&tb, 0,  0,-1,  -k, 1+k, 0.0, 2u); /* W1 - l' + k*Omega */
+        gm_delaunay_basis_add(&tb, 2,  0, 0,  -k, 1+k, 0.0, 2u); /* W1 + 2D + k*Omega */
+        gm_delaunay_basis_add(&tb,-2,  0, 0,  -k, 1+k, 0.0, 2u); /* W1 - 2D + k*Omega */
+        gm_delaunay_basis_add(&tb, 2, -1, 0,  -k, 1+k, 0.0, 2u); /* W1 + 2D-l + k*Omega */
+        gm_delaunay_basis_add(&tb,-2,  1, 0,  -k, 1+k, 0.0, 2u); /* W1 - 2D+l + k*Omega */
     }
-    add_term(&tb, 0, -1, 0, 0, 2, 0.0, 4u); /* 2*W1 - l (13.4815 cy/yr, ~3.7"!) */
-    add_term(&tb, 0,  1, 0, 0, 2, 0.0, 2u); /* 2*W1 + l */
-    add_term(&tb, 0, -2, 0, 0, 3, 0.0, 2u); /* 3*W1 - 2l */
-    add_term(&tb, 0,  0, 0, 0, 2, 0.0, 3u); /* 2*W1 */
-    add_term(&tb, 0,  0, 0, 0, 1, 0.0, 3u); /* W1 */
+    gm_delaunay_basis_add(&tb, 0, -1, 0, 0, 2, 0.0, 4u); /* 2*W1 - l (13.4815 cy/yr, ~3.7"!) */
+    gm_delaunay_basis_add(&tb, 0,  1, 0, 0, 2, 0.0, 2u); /* 2*W1 + l */
+    gm_delaunay_basis_add(&tb, 0, -2, 0, 0, 3, 0.0, 2u); /* 3*W1 - 2l */
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 2, 0.0, 3u); /* 2*W1 */
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 1, 0.0, 3u); /* W1 */
     /* Earth J2 lunisolar precession sidebands on Omega */
     double f_prec = 50.28796 / 1296000.0;
-    add_term(&tb, 0, 0, 0, -1, 1,  f_prec, 3u);
-    add_term(&tb, 0, 0, 0, -2, 2, 2.0*f_prec, 2u);
-    add_term(&tb, 0, 0, 0,  0, 1,  f_prec, 2u);
+    gm_delaunay_basis_add(&tb, 0, 0, 0, -1, 1,  f_prec, 3u);
+    gm_delaunay_basis_add(&tb, 0, 0, 0, -2, 2, 2.0*f_prec, 2u);
+    gm_delaunay_basis_add(&tb, 0, 0, 0,  0, 1,  f_prec, 2u);
 
     /* Main-Problem Delaunay grid (D, l, l', F) up to order 6 (incl. physical libration in longitude & node!) */
-    add_term(&tb, 0,  1,  0,  0, 0, 0.0, 5u); /* l (91" in psi) */
-    add_term(&tb, 0,  0,  1,  0, 0, 0.0, 5u); /* l' (91" in psi, e'(t)!) */
-    add_term(&tb, 2, -2,  0,  0, 0, 0.0, 4u); /* 2D-2l */
-    add_term(&tb, 0,  2,  0, -2, 0, 0.0, 4u); /* 2l-2F (3-yr resonance!) */
-    add_term(&tb, 2, -1,  0,  0, 0, 0.0, 4u); /* 2D-l */
-    add_term(&tb, 2,  0,  0,  0, 0, 0.0, 4u); /* 2D */
-    add_term(&tb, 0,  0,  0,  2, 0, 0.0, 4u); /* 2F */
-    add_term(&tb, 0,  0,  0,  1, 0, 0.0, 4u); /* F */
-    add_term(&tb, 2,  0,  0, -2, 0, 0.0, 4u); /* 2D-2F */
+    gm_delaunay_basis_add(&tb, 0,  1,  0,  0, 0, 0.0, 5u); /* l (91" in psi) */
+    gm_delaunay_basis_add(&tb, 0,  0,  1,  0, 0, 0.0, 5u); /* l' (91" in psi, e'(t)!) */
+    gm_delaunay_basis_add(&tb, 2, -2,  0,  0, 0, 0.0, 4u); /* 2D-2l */
+    gm_delaunay_basis_add(&tb, 0,  2,  0, -2, 0, 0.0, 4u); /* 2l-2F (3-yr resonance!) */
+    gm_delaunay_basis_add(&tb, 2, -1,  0,  0, 0, 0.0, 4u); /* 2D-l */
+    gm_delaunay_basis_add(&tb, 2,  0,  0,  0, 0, 0.0, 4u); /* 2D */
+    gm_delaunay_basis_add(&tb, 0,  0,  0,  2, 0, 0.0, 4u); /* 2F */
+    gm_delaunay_basis_add(&tb, 0,  0,  0,  1, 0, 0.0, 4u); /* F */
+    gm_delaunay_basis_add(&tb, 2,  0,  0, -2, 0, 0.0, 4u); /* 2D-2F */
     for (int iD = -4; iD <= 4; ++iD) {
         for (int il = -4; il <= 4; ++il) {
             for (int ilp = -2; ilp <= 2; ++ilp) {
@@ -661,7 +472,7 @@ int main(int argc, char **argv) {
                     if (ord >= 5 && (abs(ilp) > 1 || abs(iF) > 2)) continue;
                     uint8_t deg = (ord <= 2) ? 3u : ((ord <= 4) ? 1u : 0u);
                     if (abs(ilp) >= 1 && ord <= 4 && deg < 2u) deg = 2u;
-                    add_term(&tb, iD, il, ilp, iF, 0, 0.0, deg);
+                    gm_delaunay_basis_add(&tb, iD, il, ilp, iF, 0, 0.0, deg);
                 }
             }
         }
@@ -669,19 +480,19 @@ int main(int argc, char **argv) {
 
     /* Venus Great Inequality & key Venus/Jupiter planetary resonances in lunar librations */
     double f_VGI = 18.0 * f_V - 16.0 * f_E;
-    add_term(&tb, 0, -1, 0, 0, 0, f_VGI, 5u);
-    add_term(&tb, 0,  0, 0, 0, 0, f_VGI, 2u);
-    add_term(&tb, 0,  2, 0, 0, 0,-f_VGI, 2u);
-    add_term(&tb, 0, -1, 0,-1, 1, f_VGI, 2u);
-    add_term(&tb, 0, -1, 0, 1,-1, f_VGI, 2u);
-    add_term(&tb, 0,  0, 0, 0, 0, 2.0*f_V - 3.0*f_E, 2u);
-    add_term(&tb, 0,  0, 0, 0, 0, 8.0*f_V - 13.0*f_E, 2u);
-    add_term(&tb, 0,  0, 0, 0, 0, f_V - f_E, 1u);
-    add_term(&tb, 0,  0, 0, 0, 0, 2.0*(f_V - f_E), 1u);
-    add_term(&tb, 0,  0, 0, 0, 0, f_J, 1u);
-    add_term(&tb, 0,  0, 0, 0, 0, 2.0*f_J, 1u);
-    add_term(&tb, 0,  0, 0, 0, 0, f_E - f_J, 1u);
-    add_term(&tb, 0,  0, 0, 0, 0, 2.0*(f_E - f_J), 1u);
+    gm_delaunay_basis_add(&tb, 0, -1, 0, 0, 0, f_VGI, 5u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, f_VGI, 2u);
+    gm_delaunay_basis_add(&tb, 0,  2, 0, 0, 0,-f_VGI, 2u);
+    gm_delaunay_basis_add(&tb, 0, -1, 0,-1, 1, f_VGI, 2u);
+    gm_delaunay_basis_add(&tb, 0, -1, 0, 1,-1, f_VGI, 2u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, 2.0*f_V - 3.0*f_E, 2u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, 8.0*f_V - 13.0*f_E, 2u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, f_V - f_E, 1u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, 2.0*(f_V - f_E), 1u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, f_J, 1u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, 2.0*f_J, 1u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, f_E - f_J, 1u);
+    gm_delaunay_basis_add(&tb, 0,  0, 0, 0, 0, 2.0*(f_E - f_J), 1u);
 
     /* Note: let the two-band nonlinear peak hunter find exact DE441 free libration frequencies! */
 
@@ -689,12 +500,14 @@ int main(int argc, char **argv) {
     int est_cols = SEC_POLY_DEG + 1;
     for (int i = 0; i < tb.count; ++i) est_cols += 2 * ((int)tb.list[i].deg + 1);
     printf("Pass 1: %d candidate terms (%d cols, M=%d)...\n", tb.count, est_cols, N_FIT_SAMPLES / 4);
-    if (fit_libr_cholesky(N_FIT_SAMPLES, 4, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
+    if (gm_fit_delaunay_cholesky(N_FIT_SAMPLES, 4, t_yr, tau, arg_vals, targets,
+                                 &tb, SEC_POLY_DEG, RIDGE_ALPHA, &n_cols,
+                                 &coeffs) != 0) {
         fprintf(stderr, "Pass 1 failed\n"); goto cleanup;
     }
 
     /* Prune Pass 1 */
-    TermBasis pruned = tb; pruned.count = 0;
+    pruned.count = 0;
     {
         int col = SEC_POLY_DEG + 1;
         for (int f = 0; f < tb.count; ++f) {
@@ -718,15 +531,21 @@ int main(int argc, char **argv) {
     }
     printf("Peak hunter added %d new terms (total %d).\n", added, pruned.count);
     free(coeffs); coeffs = NULL;
-    tb = pruned;
+    {
+        GmDelaunayBasis tmp = tb;
+        tb = pruned;
+        pruned = tmp;
+    }
 
     printf("Pass 2: %d terms (M=%d)...\n", tb.count, N_FIT_SAMPLES / 2);
-    if (fit_libr_cholesky(N_FIT_SAMPLES, 2, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
+    if (gm_fit_delaunay_cholesky(N_FIT_SAMPLES, 2, t_yr, tau, arg_vals, targets,
+                                 &tb, SEC_POLY_DEG, RIDGE_ALPHA, &n_cols,
+                                 &coeffs) != 0) {
         fprintf(stderr, "Pass 2 failed\n"); goto cleanup;
     }
 
     /* Final prune after Pass 2 (now that the 23" wobble/libration noise floor is gone!) */
-    TermBasis final_tb = tb; final_tb.count = 0;
+    final_tb.count = 0;
     {
         int col = SEC_POLY_DEG + 1;
         for (int f = 0; f < tb.count; ++f) {
@@ -746,11 +565,17 @@ int main(int argc, char **argv) {
         }
     }
     free(coeffs); coeffs = NULL;
-    tb = final_tb;
+    {
+        GmDelaunayBasis tmp = tb;
+        tb = final_tb;
+        final_tb = tmp;
+    }
 
     printf("Pass 3 (final clean refit >= %.3f\"): %d terms (M=%d)...\n",
            PRUNE_THRESH_AS, tb.count, N_FIT_SAMPLES);
-    if (fit_libr_cholesky(N_FIT_SAMPLES, 1, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
+    if (gm_fit_delaunay_cholesky(N_FIT_SAMPLES, 1, t_yr, tau, arg_vals, targets,
+                                 &tb, SEC_POLY_DEG, RIDGE_ALPHA, &n_cols,
+                                 &coeffs) != 0) {
         fprintf(stderr, "Pass 3 failed\n"); goto cleanup;
     }
     printf("Pass 3 solved: %d terms -> %d cols\n", tb.count, n_cols);
@@ -822,6 +647,9 @@ int main(int argc, char **argv) {
 
     exit_code = 0;
 cleanup:
+    gm_delaunay_basis_free(&tb);
+    gm_delaunay_basis_free(&pruned);
+    gm_delaunay_basis_free(&final_tb);
     te_close(&gen);
     te_close(&eph);
     free(ptau); free(pval);

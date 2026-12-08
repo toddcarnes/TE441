@@ -283,9 +283,16 @@ int te_cheb_fit_payload(const char magic[8], int n_comp, double t_start,
       n_coeff > CHEB_MAX_COEFF)
     return -1;
 
-  uint32_t n_blocks = (uint32_t)ceil((t_end - t_start) / block_days);
+  double nb_d = ceil((t_end - t_start) / block_days);
+  if (!isfinite(nb_d) || nb_d < 1.0 || nb_d > (double)UINT32_MAX)
+    return TE_ERR_INVALID;
+  uint32_t n_blocks = (uint32_t)nb_d;
   size_t per_blk = (size_t)n_comp * (size_t)n_coeff;
+  if ((size_t)n_blocks > SIZE_MAX / per_blk)
+    return TE_ERR_NOMEM;
   size_t total_doubles = (size_t)n_blocks * per_blk;
+  if (total_doubles > (SIZE_MAX - sizeof(ChebPayloadHdr)) / sizeof(double))
+    return TE_ERR_NOMEM;
   size_t total_bytes = sizeof(ChebPayloadHdr) + total_doubles * sizeof(double);
 
   unsigned char *buf = (unsigned char *)calloc(1, total_bytes);
