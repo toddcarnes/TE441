@@ -95,6 +95,14 @@ typedef enum {
     TE_LOAD_MEMORY = 2  /* Preload native Chebyshev/Poisson payloads into RAM (JPL DE streams) */
 } TeLoadMode;
 
+typedef enum {
+    TE_OK          =  0, /* Success */
+    TE_ERR_INVALID = -1, /* Invalid argument, open failure, out-of-range JED, or unmounted body */
+    TE_ERR_FORMAT  = -2, /* Unrecognized or corrupt binary format */
+    TE_ERR_NOMEM   = -3, /* Memory allocation failed */
+    TE_ERR_IO      = -4  /* I/O error or truncated file/buffer */
+} TeStatus;
+
 /* On-disk container structures (little-endian, 8-byte aligned) */
 typedef struct {
     char     magic[8];     /* "TE441C\0\0" or "TE441P\0\0" */
@@ -229,6 +237,7 @@ int te_body_from_naif(int naif_id);
 /* Human-readable names for diagnostics */
 const char *te_body_name(TeBodyId body_id);
 const char *te_file_kind_name(TeFileKind kind);
+const char *te_status_name(int status);
 
 #ifdef __cplusplus
 }
