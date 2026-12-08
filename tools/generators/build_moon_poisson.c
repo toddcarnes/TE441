@@ -137,7 +137,10 @@ static void j2000_eclip_to_date(const double v_j2000[3], double q, double p, dou
 
 /* Fit degree-deg polynomial in orthogonal Chebyshev basis T_0..T_deg(tau)
  * (condition number ~1.4 even at deg=12), then convert to exact monomials. */
-static void fit_poly_1d(int n, const double *tau, const double *y, int deg, double *out_c) {
+static int fit_poly_1d(int n, const double *tau, const double *y, int deg, double *out_c) {
+    int m = deg + 1;
+    if (n < 2 || deg < 1 || m > 20 || !tau || !y || !out_c)
+        return -1;
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, y0 = 0.0, y1 = 0.0;
     for (int i = 0; i < n; ++i) {
         double u = tau[i], v = y[i];
@@ -145,10 +148,11 @@ static void fit_poly_1d(int n, const double *tau, const double *y, int deg, doub
         y0 += v;   y1 += u * v;
     }
     double det = s0 * s2 - s1 * s1;
+    if (fabs(det) < 1e-18 || !isfinite(det))
+        return -1;
     double c0 = (y0 * s2 - y1 * s1) / det;
     double c1 = (s0 * y1 - s1 * y0) / det;
 
-    int m = deg + 1;
     double ATA[20 * 20] = {0};
     double ATb[20]      = {0};
     double c_cheb[20]   = {0};
@@ -164,7 +168,8 @@ static void fit_poly_1d(int n, const double *tau, const double *y, int deg, doub
             for (int b = 0; b <= a; ++b) ATA[a * m + b] += T[a] * T[b];
         }
     }
-    gm_cholesky_factor(m, ATA);
+    if (gm_cholesky_factor(m, ATA) != 0)
+        return -1;
     gm_cholesky_solve(m, ATA, ATb, c_cheb);
 
     /* Convert Chebyshev basis T_p(u) -> monomial basis u^k */
@@ -187,6 +192,7 @@ static void fit_poly_1d(int n, const double *tau, const double *y, int deg, doub
     }
     out_c[0] += c0;
     out_c[1] += c1;
+    return 0;
 }
 
 /* Evaluate a secular polynomial in tau and optional analytical derivative d/dt_yr. */
@@ -498,12 +504,6 @@ static int fit_moon_cholesky(int n_samples, int sample_stride,
     /* Subsample indices if sample_stride > 1 */
     int n_use = (n_samples + sample_stride - 1) / sample_stride;
     int *t_col_start = (int *)malloc((size_t)(tb->count + 1) * sizeof(int));
-    int cur = poly_deg + 1;
-    for (int f = 0; f < tb->count; ++f) {
-        t_col_start[f] = cur;
-        cur += 2 * ((int)tb->list[f].deg + 1);
-    }
-
     double *ATA = (double *)calloc((size_t)n_cols * (size_t)n_cols, sizeof(double));
     double *ATb = (double *)calloc(3u * (size_t)n_cols, sizeof(double));
     double *coeffs_flat = (double *)calloc(3u * (size_t)n_cols, sizeof(double));
@@ -513,10 +513,15 @@ static int fit_moon_cholesky(int n_samples, int sample_stride,
     double *t_blk   = (double *)malloc((size_t)CHUNK * sizeof(double));
     double *u_blk   = (double *)malloc((size_t)CHUNK * sizeof(double));
     double *a_blk   = (double *)malloc(5u * (size_t)CHUNK * sizeof(double));
-    if (!ATA || !ATb || !coeffs_flat || !col_blk || !y_blk || !t_blk || !u_blk || !a_blk) {
+    if (!t_col_start || !ATA || !ATb || !coeffs_flat || !col_blk || !y_blk || !t_blk || !u_blk || !a_blk) {
         free(t_col_start); free(ATA); free(ATb); free(coeffs_flat);
         free(col_blk); free(y_blk); free(t_blk); free(u_blk); free(a_blk);
         return -1;
+    }
+    int cur = poly_deg + 1;
+    for (int f = 0; f < tb->count; ++f) {
+        t_col_start[f] = cur;
+        cur += 2 * ((int)tb->list[f].deg + 1);
     }
 
     for (int off = 0; off < n_use; off += CHUNK) {
@@ -702,6 +707,7 @@ static int hunt_slow_peaks(int n_samples, int stride, const double *t_yr,
     int n_use = (n_samples + stride - 1) / stride;
     int n_grid = 2400; /* k = 3 .. 2402 -> f = 0.00010 .. 0.08007 cy/yr (T = 10,000 .. 12.5 yr) */
     double *amps = (double *)calloc((size_t)n_grid, sizeof(double));
+    if (!amps) return -1;
     double df = 1.0 / span_yr;
     double inv_n = 2.0 / (double)n_use;
 
@@ -761,10 +767,17 @@ int main(int argc, char **argv) {
     const char *eph_path = (argc > 1) ? argv[1] : "DE441.eph";
     const char *out_path = (argc > 2) ? argv[2] : "data/Poisson/moon_poisson.bin";
 
+    int exit_code = 1;
     TeEph eph = {0};
+    double *ec_tau = NULL, *ec_q = NULL, *ec_p = NULL;
+    double *at_tau = NULL, *u_W1 = NULL, *u_varpi = NULL, *u_Omega = NULL, *u_LE = NULL, *u_vpE = NULL;
+    double *t_yr = NULL, *tau = NULL, *coeffs_flat = NULL;
+    double *arg_vals[5] = {NULL, NULL, NULL, NULL, NULL};
+    double *targets[3] = {NULL, NULL, NULL};
+
     if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
         fprintf(stderr, "Failed to open %s via te441\n", eph_path);
-        return 1;
+        goto cleanup;
     }
 
     double t_start   = eph.info.t_start;
@@ -779,16 +792,23 @@ int main(int argc, char **argv) {
     /* STEP 1A: Extract EMB's smooth secular orbital plane (q_E(tau), p_E(tau)) */
     printf("Step 1A: Extracting Earth mean ecliptic of date (q_E, p_E) across 30,000 yr...\n");
     int n_ec = (int)((n_recs + 9) / 10);
-    double *ec_tau = (double *)malloc((size_t)n_ec * sizeof(double));
-    double *ec_q   = (double *)malloc((size_t)n_ec * sizeof(double));
-    double *ec_p   = (double *)malloc((size_t)n_ec * sizeof(double));
+    ec_tau = (double *)malloc((size_t)n_ec * sizeof(double));
+    ec_q   = (double *)malloc((size_t)n_ec * sizeof(double));
+    ec_p   = (double *)malloc((size_t)n_ec * sizeof(double));
+    if (!ec_tau || !ec_q || !ec_p) {
+        fprintf(stderr, "ERROR: out of memory in Step 1A\n");
+        goto cleanup;
+    }
     for (int i = 0; i < n_ec; ++i) {
         int64_t r = (int64_t)i * 10;
         if (r > max_rec) r = max_rec;
         double jed = t_start + (double)r * granule + 14.0;
         if (jed > t_end) jed = t_end;
         double rh[3], vh[3], re[3], vhe[3];
-        te_eval_relative(&eph, TE_BODY_EMB, TE_BODY_SUN, jed, rh, vh);
+        if (te_eval_relative(&eph, TE_BODY_EMB, TE_BODY_SUN, jed, rh, vh) != 0) {
+            fprintf(stderr, "ERROR: te_eval_relative failed in Step 1A at JED %.2f\n", jed);
+            goto cleanup;
+        }
         icrf_to_eclip(rh, re);
         icrf_to_eclip(vh, vhe);
         double hv[3] = {
@@ -803,19 +823,28 @@ int main(int argc, char **argv) {
         ec_p[i]   =  hh[0] / (1.0 + hh[2]);
     }
     double p_qE[20], p_pE[20];
-    fit_poly_1d(n_ec, ec_tau, ec_q, ARG_POLY_DEG, p_qE);
-    fit_poly_1d(n_ec, ec_tau, ec_p, ARG_POLY_DEG, p_pE);
-    free(ec_tau); free(ec_q); free(ec_p);
+    if (fit_poly_1d(n_ec, ec_tau, ec_q, ARG_POLY_DEG, p_qE) != 0 ||
+        fit_poly_1d(n_ec, ec_tau, ec_p, ARG_POLY_DEG, p_pE) != 0) {
+        fprintf(stderr, "ERROR: fit_poly_1d failed in Step 1A\n");
+        goto cleanup;
+    }
+    free(ec_tau); ec_tau = NULL;
+    free(ec_q);   ec_q = NULL;
+    free(ec_p);   ec_p = NULL;
 
     /* STEP 1B: Stream DE441 sequentially in the ecliptic-of-date frame */
     printf("Step 1B: Extracting exact 30,000-yr Delaunay arguments in ecliptic of date...\n");
     int n_arg_pts = (int)n_recs;
-    double *at_tau  = (double *)malloc((size_t)n_arg_pts * sizeof(double));
-    double *u_W1    = (double *)malloc((size_t)n_arg_pts * sizeof(double));
-    double *u_varpi = (double *)malloc((size_t)n_arg_pts * sizeof(double));
-    double *u_Omega = (double *)malloc((size_t)n_arg_pts * sizeof(double));
-    double *u_LE    = (double *)malloc((size_t)n_arg_pts * sizeof(double));
-    double *u_vpE   = (double *)malloc((size_t)n_arg_pts * sizeof(double));
+    at_tau  = (double *)malloc((size_t)n_arg_pts * sizeof(double));
+    u_W1    = (double *)malloc((size_t)n_arg_pts * sizeof(double));
+    u_varpi = (double *)malloc((size_t)n_arg_pts * sizeof(double));
+    u_Omega = (double *)malloc((size_t)n_arg_pts * sizeof(double));
+    u_LE    = (double *)malloc((size_t)n_arg_pts * sizeof(double));
+    u_vpE   = (double *)malloc((size_t)n_arg_pts * sizeof(double));
+    if (!at_tau || !u_W1 || !u_varpi || !u_Omega || !u_LE || !u_vpE) {
+        fprintf(stderr, "ERROR: out of memory in Step 1B\n");
+        goto cleanup;
+    }
 
     double prev_lonM = 0.0, off_lonM = 0.0;
     double prev_vpM  = 0.0, off_vpM  = 0.0;
@@ -837,7 +866,10 @@ int main(int argc, char **argv) {
             double jed_s = rec_t0 + ((double)s + 0.5) * 4.0;
             if (jed_s > t_end) jed_s = t_end;
             double pm[3], vm[3], rm_j[3], vm_j[3], rm[3], vme[3];
-            te_eval_body(&eph, TE_BODY_MOON_GEO, jed_s, pm, vm);
+            if (te_eval_body(&eph, TE_BODY_MOON_GEO, jed_s, pm, vm) != 0) {
+                fprintf(stderr, "ERROR: te_eval_body(MOON_GEO) failed at JED %.2f\n", jed_s);
+                goto cleanup;
+            }
             icrf_to_eclip(pm, rm_j); icrf_to_eclip(vm, vm_j);
             j2000_eclip_to_date(rm_j, qE, pE, rm);
             j2000_eclip_to_date(vm_j, qE, pE, vme);
@@ -886,7 +918,10 @@ int main(int argc, char **argv) {
         u_Omega[r] = omM + off_omM;
 
         double rh[3], vh[3], re_j[3], vh_j[3], re[3], vhe[3];
-        te_eval_relative(&eph, TE_BODY_EMB, TE_BODY_SUN, jed_mid, rh, vh);
+        if (te_eval_relative(&eph, TE_BODY_EMB, TE_BODY_SUN, jed_mid, rh, vh) != 0) {
+            fprintf(stderr, "ERROR: te_eval_relative(EMB, SUN) failed at JED %.2f\n", jed_mid);
+            goto cleanup;
+        }
         icrf_to_eclip(rh, re_j); icrf_to_eclip(vh, vh_j);
         j2000_eclip_to_date(re_j, qE, pE, re);
         j2000_eclip_to_date(vh_j, qE, pE, vhe);
@@ -916,13 +951,21 @@ int main(int argc, char **argv) {
     }
 
     double p_W1[20], p_vpM[20], p_omM[20], p_LE[20], p_vpE[20];
-    fit_poly_1d(n_arg_pts, at_tau, u_W1,    ARG_POLY_DEG, p_W1);
-    fit_poly_1d(n_arg_pts, at_tau, u_varpi, ARG_POLY_DEG, p_vpM);
-    fit_poly_1d(n_arg_pts, at_tau, u_Omega, ARG_POLY_DEG, p_omM);
-    fit_poly_1d(n_arg_pts, at_tau, u_LE,    ARG_POLY_DEG, p_LE);
-    fit_poly_1d(n_arg_pts, at_tau, u_vpE,   ARG_POLY_DEG, p_vpE);
+    if (fit_poly_1d(n_arg_pts, at_tau, u_W1,    ARG_POLY_DEG, p_W1) != 0 ||
+        fit_poly_1d(n_arg_pts, at_tau, u_varpi, ARG_POLY_DEG, p_vpM) != 0 ||
+        fit_poly_1d(n_arg_pts, at_tau, u_Omega, ARG_POLY_DEG, p_omM) != 0 ||
+        fit_poly_1d(n_arg_pts, at_tau, u_LE,    ARG_POLY_DEG, p_LE) != 0 ||
+        fit_poly_1d(n_arg_pts, at_tau, u_vpE,   ARG_POLY_DEG, p_vpE) != 0) {
+        fprintf(stderr, "ERROR: fit_poly_1d failed in Step 1B\n");
+        goto cleanup;
+    }
 
-    free(at_tau); free(u_W1); free(u_varpi); free(u_Omega); free(u_LE); free(u_vpE);
+    free(at_tau); at_tau = NULL;
+    free(u_W1); u_W1 = NULL;
+    free(u_varpi); u_varpi = NULL;
+    free(u_Omega); u_Omega = NULL;
+    free(u_LE); u_LE = NULL;
+    free(u_vpE); u_vpE = NULL;
 
     double arg_poly[N_ARG_POLYS * (ARG_POLY_DEG + 1)];
     for (int p = 0; p <= ARG_POLY_DEG; ++p) {
@@ -946,20 +989,27 @@ int main(int argc, char **argv) {
            JULIAN_YEAR / d_rates[0], JULIAN_YEAR / d_rates[1], JULIAN_YEAR / d_rates[2],
            JULIAN_YEAR / d_rates[3], JULIAN_YEAR / d_rates[4]);
 
-    double f_V = gm_measure_mean_motion(&eph, TE_BODY_VENUS,   1, GM_MU_SUN, 150001);
-    double f_E = gm_measure_mean_motion(&eph, TE_BODY_EMB,     1, GM_MU_SUN, 100001);
-    double f_M = gm_measure_mean_motion(&eph, TE_BODY_MARS,    1, GM_MU_SUN,  60001);
-    double f_J = gm_measure_mean_motion(&eph, TE_BODY_JUPITER, 1, GM_MU_SUN,  15001);
-    double f_S = gm_measure_mean_motion(&eph, TE_BODY_SATURN,  1, GM_MU_SUN,  15001);
+    double f_V = 0.0, f_E = 0.0, f_M = 0.0, f_J = 0.0, f_S = 0.0;
+    if (gm_measure_mean_motion(&eph, TE_BODY_VENUS,   1, GM_MU_SUN, 150001, &f_V) != 0 ||
+        gm_measure_mean_motion(&eph, TE_BODY_EMB,     1, GM_MU_SUN, 100001, &f_E) != 0 ||
+        gm_measure_mean_motion(&eph, TE_BODY_MARS,    1, GM_MU_SUN,  60001, &f_M) != 0 ||
+        gm_measure_mean_motion(&eph, TE_BODY_JUPITER, 1, GM_MU_SUN,  15001, &f_J) != 0 ||
+        gm_measure_mean_motion(&eph, TE_BODY_SATURN,  1, GM_MU_SUN,  15001, &f_S) != 0) {
+        fprintf(stderr, "ERROR: failed measuring planetary mean motions\n");
+        goto cleanup;
+    }
 
     /* STEP 2: Sample M = 220,000 alias-free jittered Moon states */
     printf("\nStep 2: Sampling %d alias-free jittered Moon states in ecliptic of date...\n", N_FIT_SAMPLES);
-    double *t_yr = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
-    double *tau  = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
-    double *arg_vals[5];
+    t_yr = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
+    tau  = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
     for (int a = 0; a < 5; ++a) arg_vals[a] = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
-    double *targets[3];
     for (int e = 0; e < 3; ++e) targets[e] = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
+    if (!t_yr || !tau || !arg_vals[0] || !arg_vals[1] || !arg_vals[2] ||
+        !arg_vals[3] || !arg_vals[4] || !targets[0] || !targets[1] || !targets[2]) {
+        fprintf(stderr, "ERROR: out of memory in Step 2\n");
+        goto cleanup;
+    }
 
     double span = t_end - t_start;
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
@@ -982,7 +1032,10 @@ int main(int argc, char **argv) {
         double pE = eval_poly(&arg_poly[6 * ap_stride], ARG_POLY_DEG, tau[i], 1.0 / t_half_yr, NULL);
 
         double pm[3], rm_j[3], rm[3];
-        te_eval_body(&eph, TE_BODY_MOON_GEO, jed, pm, NULL);
+        if (te_eval_body(&eph, TE_BODY_MOON_GEO, jed, pm, NULL) != 0) {
+            fprintf(stderr, "ERROR: te_eval_body(MOON_GEO) failed in Step 2 at JED %.2f\n", jed);
+            goto cleanup;
+        }
         icrf_to_eclip(pm, rm_j);
         j2000_eclip_to_date(rm_j, qE, pE, rm);
 
@@ -1001,14 +1054,13 @@ int main(int argc, char **argv) {
     build_moon_basis(&tb, f_V, f_E, f_M, f_J, f_S);
 
     int n_cols = 0;
-    double *coeffs_flat = NULL;
     int est_cols = SEC_POLY_DEG + 1;
     for (int i = 0; i < tb.count; ++i) est_cols += 2 * ((int)tb.list[i].deg + 1);
     printf("Pass 1 (collinearity-free basis): %d candidate terms (%d cols, M=%d)...\n",
            tb.count, est_cols, N_FIT_SAMPLES / 5);
     if (fit_moon_cholesky(N_FIT_SAMPLES, 5, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG,
                           &n_cols, &coeffs_flat) != 0) {
-        fprintf(stderr, "Pass 1 Cholesky failed\n"); te_close(&eph); return 1;
+        fprintf(stderr, "Pass 1 Cholesky failed\n"); goto cleanup;
     }
 
     TermBasis pruned = tb;
@@ -1035,8 +1087,13 @@ int main(int argc, char **argv) {
     }
     {
         int n_use = (N_FIT_SAMPLES + 5 - 1) / 5;
-        double *res_as[3];
+        double *res_as[3] = {NULL, NULL, NULL};
         for (int e = 0; e < 3; ++e) res_as[e] = (double *)malloc((size_t)n_use * sizeof(double));
+        if (!res_as[0] || !res_as[1] || !res_as[2]) {
+            for (int e = 0; e < 3; ++e) free(res_as[e]);
+            fprintf(stderr, "ERROR: out of memory allocating residual buffers\n");
+            goto cleanup;
+        }
         eval_fit_residual(N_FIT_SAMPLES, 5, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG,
                           n_cols, coeffs_flat, res_as);
         double r0 = 0.0, r1 = 0.0, r2 = 0.0;
@@ -1049,8 +1106,12 @@ int main(int argc, char **argv) {
                sqrt(r0/n_use), sqrt(r1/n_use), sqrt(r2/n_use));
 
         int added = hunt_slow_peaks(N_FIT_SAMPLES, 5, t_yr, res_as, 2.0 * t_half_yr, &pruned);
-        printf("Slow-band alias-free peak hunter added %d new terms (total %d).\n", added, pruned.count);
         for (int e = 0; e < 3; ++e) free(res_as[e]);
+        if (added < 0) {
+            fprintf(stderr, "ERROR: slow-band peak hunter failed\n");
+            goto cleanup;
+        }
+        printf("Slow-band alias-free peak hunter added %d new terms (total %d).\n", added, pruned.count);
     }
 
     free(coeffs_flat); coeffs_flat = NULL;
@@ -1060,7 +1121,7 @@ int main(int argc, char **argv) {
            PRUNE_THRESH_AS, tb.count, N_FIT_SAMPLES);
     if (fit_moon_cholesky(N_FIT_SAMPLES, 1, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG,
                           &n_cols, &coeffs_flat) != 0) {
-        fprintf(stderr, "Pass 2 Cholesky failed\n"); te_close(&eph); return 1;
+        fprintf(stderr, "Pass 2 Cholesky failed\n"); goto cleanup;
     }
     printf("Pass 2 solved: %d terms -> %d cols (POLY_DEG=%d, Ridge=%.1e)\n",
            tb.count, n_cols, SEC_POLY_DEG, RIDGE_ALPHA);
@@ -1080,15 +1141,18 @@ int main(int argc, char **argv) {
     hdr.t_mid        = t_mid;
     hdr.t_half_yr    = t_half_yr;
 
-    te_ensure_parent_dirs(out_path);
+    if (te_ensure_parent_dirs(out_path) != 0) {
+        fprintf(stderr, "ERROR: failed creating parent directories for %s\n", out_path);
+        goto cleanup;
+    }
     FILE *out = fopen(out_path, "wb");
-    if (!out) { perror("Failed to open output file"); te_close(&eph); return 1; }
+    if (!out) { perror("Failed to open output file"); goto cleanup; }
     int wok = (fwrite(&hdr, sizeof(hdr), 1, out) == 1 &&
                fwrite(arg_poly, sizeof(double), (size_t)N_ARG_POLYS * (size_t)ap_stride, out) == (size_t)N_ARG_POLYS * (size_t)ap_stride &&
                fwrite(tb.list, sizeof(MoonPoissonTerm), (size_t)tb.count, out) == (size_t)tb.count &&
                fwrite(coeffs_flat, sizeof(double), 3u * (size_t)n_cols, out) == 3u * (size_t)n_cols);
     if (fclose(out) != 0) wok = 0;
-    if (!wok) { fprintf(stderr, "ERROR: write failed\n"); te_close(&eph); return 1; }
+    if (!wok) { fprintf(stderr, "ERROR: write failed\n"); goto cleanup; }
 
     size_t total_bytes = sizeof(hdr)
                        + (size_t)N_ARG_POLYS * (size_t)ap_stride * sizeof(double)
@@ -1102,17 +1166,21 @@ int main(int argc, char **argv) {
                               &rms_km, &max_km, &rms_as, &max_as,
                               &rms_v, &max_v, &worst_jed) != 0) {
         fprintf(stderr, "ERROR: verification failed for %s\n", out_path);
-        te_close(&eph); return 1;
+        goto cleanup;
     }
-    te_close(&eph);
     printf("\nOff-grid verification (%d epochs vs %s via te441):\n", VERIFY_EPOCHS, eph_path);
     printf("  3D Position Error : RMS = %10.3f km    | Max = %10.3f km (at JED %.2f)\n",
            rms_km, max_km, worst_jed);
     printf("  Angular Error     : RMS = %10.3f\"     | Max = %10.3f\"\n", rms_as, max_as);
     printf("  3D Velocity Error : RMS =  %.3e km/s | Max =  %.3e km/s\n", rms_v, max_v);
 
+    exit_code = 0;
+cleanup:
+    te_close(&eph);
+    free(ec_tau); free(ec_q); free(ec_p);
+    free(at_tau); free(u_W1); free(u_varpi); free(u_Omega); free(u_LE); free(u_vpE);
     free(t_yr); free(tau); free(coeffs_flat);
     for (int a = 0; a < 5; ++a) free(arg_vals[a]);
     for (int e = 0; e < 3; ++e) free(targets[e]);
-    return 0;
+    return exit_code;
 }

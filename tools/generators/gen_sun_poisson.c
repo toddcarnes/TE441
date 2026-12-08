@@ -221,16 +221,20 @@ static int fit_least_squares(int n, const double *tau, const double *y,
 }
 
 /* Evaluate current model residuals across all training samples for spectral peak hunting. */
-static void compute_residual(int n, const double *tau, const double *y,
-                             int n_terms, const double *omega,
-                             double c0, double c1,
-                             const double *ak, const double *bk,
-                             double *res) {
+static int compute_residual(int n, const double *tau, const double *y,
+                            int n_terms, const double *omega,
+                            double c0, double c1,
+                            const double *ak, const double *bk,
+                            double *res) {
     double dt = tau[1] - tau[0];
     double *cc = (n_terms > 0) ? (double *)malloc((size_t)n_terms * sizeof(double)) : NULL;
     double *ss = (n_terms > 0) ? (double *)malloc((size_t)n_terms * sizeof(double)) : NULL;
     double *dc = (n_terms > 0) ? (double *)malloc((size_t)n_terms * sizeof(double)) : NULL;
     double *ds = (n_terms > 0) ? (double *)malloc((size_t)n_terms * sizeof(double)) : NULL;
+    if (n_terms > 0 && (!cc || !ss || !dc || !ds)) {
+        free(cc); free(ss); free(dc); free(ds);
+        return -3;
+    }
     for (int j = 0; j < n_terms; ++j) {
         cc[j] = cos(omega[j] * tau[0]);
         ss[j] = sin(omega[j] * tau[0]);
@@ -248,6 +252,7 @@ static void compute_residual(int n, const double *tau, const double *y,
         res[i] = y[i] - pred;
     }
     free(cc); free(ss); free(dc); free(ds);
+    return 0;
 }
 
 /* Continuous golden-section search refining a discrete spectral peak frequency to sub-bin precision. */
@@ -287,14 +292,19 @@ static double golden_refine_freq(int n, double t0, double dt, const double *w_si
 }
 
 /* Iteratively extract harmonics per Cartesian axis via FFT + NAFF + joint least-squares relaxation. */
-static void extract_axis_model(int n, const double *tau, const double *y,
-                               const double *hann, int n_terms,
-                               double *omega, double *c0, double *c1,
-                               double *ak, double *bk) {
+static int extract_axis_model(int n, const double *tau, const double *y,
+                              const double *hann, int n_terms,
+                              double *omega, double *c0, double *c1,
+                              double *ak, double *bk) {
+    int rc = -1;
     double *re    = (double *)malloc((size_t)n * sizeof(double));
     double *im    = (double *)malloc((size_t)n * sizeof(double));
     double *res   = (double *)malloc((size_t)n * sizeof(double));
     double *w_res = (double *)malloc((size_t)n * sizeof(double));
+    if (!re || !im || !res || !w_res) {
+        rc = -3;
+        goto cleanup;
+    }
 
     double dt      = tau[1] - tau[0];
     double dw_bin  = 2.0 * M_PI / ((double)n * dt);
@@ -308,7 +318,8 @@ static void extract_axis_model(int n, const double *tau, const double *y,
     if (bin_max >= n / 2) bin_max = n / 2 - 1;
 
     /* Remove initial linear trend */
-    fit_least_squares(n, tau, y, 0, omega, c0, c1, ak, bk);
+    if (fit_least_squares(n, tau, y, 0, omega, c0, c1, ak, bk) != 0)
+        goto cleanup;
     for (int i = 0; i < n; ++i) res[i] = y[i] - ((*c0) + (*c1) * tau[i]);
 
     for (int k = 0; k < n_terms; ++k) {
@@ -317,7 +328,8 @@ static void extract_axis_model(int n, const double *tau, const double *y,
             re[i]    = w_res[i];
             im[i]    = 0.0;
         }
-        gm_fft_radix2(n, re, im);
+        if (gm_fft_radix2(n, re, im) != 0)
+            goto cleanup;
 
         int best_bin = bin_min;
         double best_p = -1.0;
@@ -339,8 +351,9 @@ static void extract_axis_model(int n, const double *tau, const double *y,
                                       (double)best_bin * dw_bin, 1.25 * dw_bin,
                                       w_min, w_max, k, omega, -1, min_sep);
 
-        fit_least_squares(n, tau, y, k + 1, omega, c0, c1, ak, bk);
-        compute_residual(n, tau, y, k + 1, omega, *c0, *c1, ak, bk, res);
+        if (fit_least_squares(n, tau, y, k + 1, omega, c0, c1, ak, bk) != 0 ||
+            compute_residual(n, tau, y, k + 1, omega, *c0, *c1, ak, bk, res) != 0)
+            goto cleanup;
     }
 
     /* Joint unweighted frequency relaxation passes (Gauss-Seidel): re-center
@@ -385,34 +398,53 @@ static void extract_axis_model(int n, const double *tau, const double *y,
                 }
             }
         }
-        fit_least_squares(n, tau, y, n_terms, omega, c0, c1, ak, bk);
-        compute_residual(n, tau, y, n_terms, omega, *c0, *c1, ak, bk, res);
+        if (fit_least_squares(n, tau, y, n_terms, omega, c0, c1, ak, bk) != 0 ||
+            compute_residual(n, tau, y, n_terms, omega, *c0, *c1, ak, bk, res) != 0)
+            goto cleanup;
     }
 
+    rc = 0;
+cleanup:
     free(re); free(im); free(res); free(w_res);
+    return rc;
 }
 
 int main(int argc, char **argv) {
     const char *eph_path = (argc > 1) ? argv[1] : "DE441.eph";
     const char *out_path = (argc > 2) ? argv[2] : "data/Poisson/sun_poisson.bin";
-    int n_terms          = (argc > 3) ? atoi(argv[3]) : DEFAULT_N_TERMS;
-
-    if (n_terms < 1 || n_terms > 256) {
-        fprintf(stderr, "Usage: gen_sun_poisson [de441.eph] [out.bin] [n_terms (1..256)]\n");
-        return 1;
+    int n_terms          = DEFAULT_N_TERMS;
+    if (argc > 3) {
+        char *endptr = NULL;
+        errno = 0;
+        long val = strtol(argv[3], &endptr, 10);
+        if (endptr == argv[3] || *endptr != '\0' || errno == ERANGE || val < 1 || val > 256) {
+            fprintf(stderr, "Usage: gen_sun_poisson [de441.eph] [out.bin] [n_terms (1..256)]\n");
+            return 1;
+        }
+        n_terms = (int)val;
     }
 
+    int exit_code = 1;
     TeEph eph = {0};
+    double *tau = NULL;
+    double *hann = NULL;
+    double *xyz[3] = {NULL, NULL, NULL};
+    double *all_omega[3] = {NULL, NULL, NULL};
+    double *all_ak[3] = {NULL, NULL, NULL};
+    double *all_bk[3] = {NULL, NULL, NULL};
+
     if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
         fprintf(stderr, "Failed to open %s via te441\n", eph_path);
-        return 1;
+        goto cleanup;
     }
 
-    double *tau  = (double *)malloc((size_t)N_FFT * sizeof(double));
-    double *hann = (double *)malloc((size_t)N_FFT * sizeof(double));
-    double *xyz[3];
-    for (int a = 0; a < 3; ++a) {
+    tau  = (double *)malloc((size_t)N_FFT * sizeof(double));
+    hann = (double *)malloc((size_t)N_FFT * sizeof(double));
+    for (int a = 0; a < 3; ++a)
         xyz[a] = (double *)malloc((size_t)N_FFT * sizeof(double));
+    if (!tau || !hann || !xyz[0] || !xyz[1] || !xyz[2]) {
+        fprintf(stderr, "ERROR: out of memory allocating sample buffers\n");
+        goto cleanup;
     }
 
     double t_start = eph.info.t_start;
@@ -431,15 +463,13 @@ int main(int argc, char **argv) {
         double pos[3];
         if (te_eval_body(&eph, TE_BODY_SUN, jed, pos, NULL) != 0) {
             fprintf(stderr, "DE441 read error at sample %d\n", i);
-            te_close(&eph);
-            return 1;
+            goto cleanup;
         }
         xyz[0][i] = pos[0];
         xyz[1][i] = pos[1];
         xyz[2][i] = pos[2];
     }
 
-    double *all_omega[3], *all_ak[3], *all_bk[3];
     double all_c0[3] = { 0.0, 0.0, 0.0 };
     double all_c1[3] = { 0.0, 0.0, 0.0 };
     const char axis_names[3] = { 'X', 'Y', 'Z' };
@@ -448,10 +478,17 @@ int main(int argc, char **argv) {
         all_omega[a] = (double *)calloc((size_t)n_terms, sizeof(double));
         all_ak[a]    = (double *)calloc((size_t)n_terms, sizeof(double));
         all_bk[a]    = (double *)calloc((size_t)n_terms, sizeof(double));
+        if (!all_omega[a] || !all_ak[a] || !all_bk[a]) {
+            fprintf(stderr, "ERROR: out of memory allocating axis %c model\n", axis_names[a]);
+            goto cleanup;
+        }
 
-        extract_axis_model(N_FFT, tau, xyz[a], hann, n_terms,
-                           all_omega[a], &all_c0[a], &all_c1[a],
-                           all_ak[a], all_bk[a]);
+        if (extract_axis_model(N_FFT, tau, xyz[a], hann, n_terms,
+                               all_omega[a], &all_c0[a], &all_c1[a],
+                               all_ak[a], all_bk[a]) != 0) {
+            fprintf(stderr, "ERROR: harmonic extraction failed for axis %c\n", axis_names[a]);
+            goto cleanup;
+        }
 
         double max_amp = 0.0;
         for (int k = 0; k < n_terms; ++k) {
@@ -467,12 +504,14 @@ int main(int argc, char **argv) {
     }
 
     /* Write binary file */
-    te_ensure_parent_dirs(out_path);
+    if (te_ensure_parent_dirs(out_path) != 0) {
+        fprintf(stderr, "ERROR: failed creating parent directories for %s\n", out_path);
+        goto cleanup;
+    }
     FILE *out = fopen(out_path, "wb");
     if (!out) {
         perror("Failed to open output binary");
-        te_close(&eph);
-        return 1;
+        goto cleanup;
     }
 
     SunPoisHdr hdr;
@@ -496,8 +535,7 @@ int main(int argc, char **argv) {
     if (fclose(out) != 0) wok = 0;
     if (!wok) {
         fprintf(stderr, "ERROR: write failed for %s\n", out_path);
-        te_close(&eph);
-        return 1;
+        goto cleanup;
     }
 
     size_t file_bytes = sizeof(SunPoisHdr) +
@@ -510,10 +548,8 @@ int main(int argc, char **argv) {
                               &rms_km, &max_km, &rms_as, &max_as,
                               &rms_v, &max_v, &wj) != 0) {
         fprintf(stderr, "ERROR: verification failed for %s\n", out_path);
-        te_close(&eph);
-        return 1;
+        goto cleanup;
     }
-    te_close(&eph);
 
     printf("\nOff-grid verification (%d epochs vs %s via te441):\n", VERIFY_EPOCHS, eph_path);
     printf("  3D Position    : RMS = %8.1f km | Max = %8.1f km (at JED %.2f)\n",
@@ -521,6 +557,9 @@ int main(int argc, char **argv) {
     printf("  3D Velocity    : RMS = %.3e km/s | Max = %.3e km/s\n",
            rms_v, max_v);
 
+    exit_code = 0;
+cleanup:
+    te_close(&eph);
     for (int a = 0; a < 3; ++a) {
         free(xyz[a]);
         free(all_omega[a]);
@@ -529,5 +568,5 @@ int main(int argc, char **argv) {
     }
     free(tau);
     free(hann);
-    return 0;
+    return exit_code;
 }

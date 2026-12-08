@@ -140,14 +140,17 @@ static int fit_nut(int n_samples, const double *tau, double *arg_vals[5], double
     double *ATA = (double *)calloc((size_t)n_cols * (size_t)n_cols, sizeof(double));
     double *ATb = (double *)calloc(2u * (size_t)n_cols, sizeof(double));
     double *coeffs = (double *)calloc(2u * (size_t)n_cols, sizeof(double));
-    if (!col_data || !ATA || !ATb || !coeffs) return -1;
+    int *starts = (n_terms > 0) ? (int *)malloc((size_t)n_terms * sizeof(int)) : NULL;
+    if (!col_data || !ATA || !ATb || !coeffs || (n_terms > 0 && !starts)) {
+        free(col_data); free(ATA); free(ATb); free(coeffs); free(starts);
+        return -1;
+    }
 
     for (int p = 0; p <= poly_deg; ++p) {
         double *dst = &col_data[(size_t)p * n_samples];
         if (p == 0) for (int i = 0; i < n_samples; ++i) dst[i] = 1.0;
         else { const double *pr = &col_data[(size_t)(p-1) * n_samples]; for (int i = 0; i < n_samples; ++i) dst[i] = pr[i] * tau[i]; }
     }
-    int *starts = (int *)malloc((size_t)n_terms * sizeof(int));
     int cur = poly_deg + 1;
     for (int f = 0; f < n_terms; ++f) { starts[f] = cur; cur += 2 * ((int)terms[f].deg + 1); }
 
@@ -207,10 +210,17 @@ int main(int argc, char **argv) {
     const char *eph_path = (argc > 1) ? argv[1] : "DE441.eph";
     const char *out_path = (argc > 2) ? argv[2] : "data/Poisson/nutation_poisson.bin";
 
+    int exit_code = 1;
     TeEph eph = {0};
+    TeEph gen = {0};
+    double *tau = NULL;
+    double *arg_vals[5] = {NULL, NULL, NULL, NULL, NULL};
+    double *targets[2] = {NULL, NULL};
+    double *coeffs = NULL;
+
     if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
         fprintf(stderr, "ERROR: failed to open %s\n", eph_path);
-        return 1;
+        goto cleanup;
     }
 
     double t_start = eph.info.t_start, t_end = eph.info.t_end, t_mid = 0.5*(t_start + t_end);
@@ -233,10 +243,14 @@ int main(int argc, char **argv) {
     }
 
     /* Sample N_FIT_SAMPLES alias-free jittered epochs across full 30,000 yr */
-    double *tau = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
-    double *arg_vals[5], *targets[2];
+    tau = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
     for (int a = 0; a < 5; ++a) arg_vals[a] = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
     for (int e = 0; e < 2; ++e) targets[e] = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
+    if (!tau || !arg_vals[0] || !arg_vals[1] || !arg_vals[2] || !arg_vals[3] ||
+        !arg_vals[4] || !targets[0] || !targets[1]) {
+        fprintf(stderr, "ERROR: out of memory allocating nutation sample buffers\n");
+        goto cleanup;
+    }
     uint64_t rng = 0x123456789ABCDEFULL;
     for (int i = 0; i < N_FIT_SAMPLES; ++i) {
         rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -246,7 +260,10 @@ int main(int argc, char **argv) {
         tau[i] = ((jed - t_mid) / JULIAN_YEAR) / t_half_yr;
         for (int a = 0; a < 5; ++a) arg_vals[a][i] = eval_poly3(&arg_poly[a * 4], tau[i], 1.0 / t_half_yr, NULL);
         double nv[2];
-        te_eval_nutation(&eph, jed, nv, NULL);
+        if (te_eval_nutation(&eph, jed, nv, NULL) != 0) {
+            fprintf(stderr, "ERROR: te_eval_nutation failed at sample %d (JED %.2f)\n", i, jed);
+            goto cleanup;
+        }
         targets[0][i] = nv[0]; targets[1][i] = nv[1];
     }
 
@@ -279,9 +296,9 @@ int main(int argc, char **argv) {
         }
     }
     printf("Pass 1: %d candidate Delaunay nutation terms...\n", n_terms);
-    int n_cols = 0; double *coeffs = NULL;
+    int n_cols = 0;
     if (fit_nut(N_FIT_SAMPLES, tau, arg_vals, targets, terms, n_terms, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
-        fprintf(stderr, "Pass 1 failed\n"); te_close(&eph); return 1;
+        fprintf(stderr, "Pass 1 failed\n"); goto cleanup;
     }
 
     /* Prune negligible terms */
@@ -304,7 +321,7 @@ int main(int argc, char **argv) {
     }
     free(coeffs); coeffs = NULL;
     if (fit_nut(N_FIT_SAMPLES, tau, arg_vals, targets, pruned, n_pruned, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
-        fprintf(stderr, "Pass 2 failed\n"); te_close(&eph); return 1;
+        fprintf(stderr, "Pass 2 failed\n"); goto cleanup;
     }
     printf("Pass 2 (pruned >= %.5f\"): %d terms -> %d cols\n", PRUNE_THRESH_AS, n_pruned, n_cols);
 
@@ -314,24 +331,26 @@ int main(int argc, char **argv) {
     hdr.n_terms = (uint32_t)n_pruned; hdr.n_cols = (uint32_t)n_cols;
     hdr.t_start = t_start; hdr.t_end = t_end; hdr.t_mid = t_mid; hdr.t_half_yr = t_half_yr;
 
-    te_ensure_parent_dirs(out_path);
+    if (te_ensure_parent_dirs(out_path) != 0) {
+        fprintf(stderr, "ERROR: failed creating parent directories for %s\n", out_path);
+        goto cleanup;
+    }
     FILE *out = fopen(out_path, "wb");
-    if (!out) { perror("open out"); te_close(&eph); return 1; }
+    if (!out) { perror("open out"); goto cleanup; }
     int wok = (fwrite(&hdr, sizeof(hdr), 1, out) == 1 &&
                fwrite(arg_poly, sizeof(double), N_ARG_POLYS * 4, out) == N_ARG_POLYS * 4 &&
                fwrite(pruned, sizeof(NutPoisTerm), (size_t)n_pruned, out) == (size_t)n_pruned &&
                fwrite(coeffs, sizeof(double), 2u * (size_t)n_cols, out) == 2u * (size_t)n_cols);
     if (fclose(out) != 0) wok = 0;
-    if (!wok) { fprintf(stderr, "ERROR: write failed\n"); te_close(&eph); return 1; }
+    if (!wok) { fprintf(stderr, "ERROR: write failed\n"); goto cleanup; }
 
     size_t total_b = sizeof(hdr) + N_ARG_POLYS*4*sizeof(double) + (size_t)n_pruned*sizeof(NutPoisTerm) + 2u*(size_t)n_cols*sizeof(double);
     printf("Wrote %s (%zu bytes, %.2f KB)\n", out_path, total_b, (double)total_b / 1024.0);
 
     /* Direct 50,000-epoch verification via te441 against DE441.eph */
-    TeEph gen = {0};
     if (te_open(out_path, TE_LOAD_MEMORY, &gen) != 0) {
         fprintf(stderr, "ERROR: te_open failed on %s\n", out_path);
-        te_close(&eph); return 1;
+        goto cleanup;
     }
     double sum_e2 = 0.0, max_e = 0.0, worst_jed = t_start;
     double sum_r2 = 0.0, max_r = 0.0;
@@ -339,14 +358,16 @@ int main(int argc, char **argv) {
         double jed = (i == 0) ? t_start : ((i == VERIFY_EPOCHS - 1) ? t_end :
                      t_start + (((double)i + 0.3719) / (double)VERIFY_EPOCHS) * span);
         double rv[2], rr[2], fv[2], fr[2];
-        te_eval_nutation(&eph, jed, rv, rr);
-        te_eval_nutation(&gen, jed, fv, fr);
+        if (te_eval_nutation(&eph, jed, rv, rr) != 0 ||
+            te_eval_nutation(&gen, jed, fv, fr) != 0) {
+            fprintf(stderr, "ERROR: nutation verify eval failed at JED %.2f\n", jed);
+            goto cleanup;
+        }
         double e = hypot(fv[0] - rv[0], fv[1] - rv[1]) * RAD_TO_ARCSEC;
         double r = hypot(fr[0] - rr[0], fr[1] - rr[1]) * RAD_TO_ARCSEC;
         sum_e2 += e * e; if (e > max_e) { max_e = e; worst_jed = jed; }
         sum_r2 += r * r; if (r > max_r) max_r = r;
     }
-    te_close(&gen);
     printf("50,000-epoch verification vs DE441.eph (via te441):\n");
     printf("  Nutation Error : RMS = %.6f\" (%.4f mas) | Max = %.6f\" (%.4f mas) at JED %.2f\n",
            sqrt(sum_e2 / VERIFY_EPOCHS), sqrt(sum_e2 / VERIFY_EPOCHS) * 1000.0,
@@ -354,9 +375,12 @@ int main(int argc, char **argv) {
     printf("  Rate Error     : RMS = %.3e \"/s | Max = %.3e \"/s\n",
            sqrt(sum_r2 / VERIFY_EPOCHS), max_r);
 
+    exit_code = 0;
+cleanup:
+    te_close(&gen);
+    te_close(&eph);
     free(tau); free(coeffs);
     for (int a = 0; a < 5; ++a) free(arg_vals[a]);
     for (int e = 0; e < 2; ++e) free(targets[e]);
-    te_close(&eph);
-    return 0;
+    return exit_code;
 }

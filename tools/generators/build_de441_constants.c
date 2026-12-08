@@ -104,9 +104,15 @@ int main(int argc, char **argv) {
         " */\n\n";
 
     /* Emit header */
-    te_ensure_parent_dirs(hdr_path);
-    FILE *hf = fopen(hdr_path, "wb");
-    if (!hf) { perror("open header"); return 1; }
+    int rc = 1;
+    FILE *hf = NULL;
+    FILE *sf = NULL;
+    if (te_ensure_parent_dirs(hdr_path) != 0) {
+        fprintf(stderr, "ERROR: failed creating parent directories for %s\n", hdr_path);
+        goto cleanup;
+    }
+    hf = fopen(hdr_path, "wb");
+    if (!hf) { perror("open header"); goto cleanup; }
     fputs(MIT_HEADER, hf);
     fprintf(hf,
         "/*\n"
@@ -162,12 +168,21 @@ int main(int argc, char **argv) {
         "}\n"
         "#endif\n\n"
         "#endif /* DE441_CONSTANTS_H */\n");
-    fclose(hf);
+    int hf_err = ferror(hf);
+    if (fclose(hf) != 0 || hf_err) {
+        hf = NULL;
+        fprintf(stderr, "ERROR: write failed for %s\n", hdr_path);
+        goto cleanup;
+    }
+    hf = NULL;
 
     /* Emit source */
-    te_ensure_parent_dirs(src_path);
-    FILE *sf = fopen(src_path, "wb");
-    if (!sf) { perror("open source"); return 1; }
+    if (te_ensure_parent_dirs(src_path) != 0) {
+        fprintf(stderr, "ERROR: failed creating parent directories for %s\n", src_path);
+        goto cleanup;
+    }
+    sf = fopen(src_path, "wb");
+    if (!sf) { perror("open source"); goto cleanup; }
     fputs(MIT_HEADER, sf);
     fprintf(sf,
         "/*\n"
@@ -182,6 +197,10 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < ncon; ++i) {
         const TeConstEntry *ce = te_const_at(&eph, (size_t)i);
+        if (!ce) {
+            fprintf(stderr, "ERROR: missing constant at index %d\n", i);
+            goto cleanup;
+        }
         fprintf(sf, "    { \"%s\", %.17g }%s\n",
                 ce->name, ce->value, (i + 1 < ncon) ? "," : "");
     }
@@ -205,9 +224,20 @@ int main(int argc, char **argv) {
         "    }\n"
         "    return -1;\n"
         "}\n");
-    fclose(sf);
-    te_close(&eph);
+    int sf_err = ferror(sf);
+    if (fclose(sf) != 0 || sf_err) {
+        sf = NULL;
+        fprintf(stderr, "ERROR: write failed for %s\n", src_path);
+        goto cleanup;
+    }
+    sf = NULL;
 
     printf("Generated %s and %s (%d exact constants).\n", hdr_path, src_path, ncon);
-    return 0;
+    rc = 0;
+
+cleanup:
+    if (hf) fclose(hf);
+    if (sf) fclose(sf);
+    te_close(&eph);
+    return rc;
 }
