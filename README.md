@@ -136,16 +136,17 @@ If you want to rebuild `data/TE441c.bin`, `data/TE441p.bin`, or any individual p
     int main(void) {
         TeEph eph;
         /* Works identically on TE441p.bin, TE441c.bin, DE441.eph, or any single-body .bin */
-        if (te_open("data/TE441p.bin", TE_LOAD_AUTO, &eph) != 0) {
-            fprintf(stderr, "Failed to open ephemeris\n");
+        int rc = te_open("data/TE441p.bin", TE_LOAD_AUTO, &eph);
+        if (rc != TE_OK) {
+            fprintf(stderr, "Failed to open ephemeris: %s\n", te_status_name(rc));
             return 1;
         }
 
         double pos_km[3], vel_kms[3];
         /* Geocentric Mars at J2000.0 (pass NULL for vel_kms if only position is needed) */
-        int rc = te_eval_relative(&eph, TE_BODY_MARS, TE_BODY_EARTH_SSB, 2451545.0, pos_km, vel_kms);
-        if (rc != 0) {
-            fprintf(stderr, "Failed to evaluate ephemeris (rc=%d)\n", rc);
+        rc = te_eval_relative(&eph, TE_BODY_MARS, TE_BODY_EARTH_SSB, 2451545.0, pos_km, vel_kms);
+        if (rc != TE_OK) {
+            fprintf(stderr, "Failed to evaluate ephemeris: %s\n", te_status_name(rc));
             te_close(&eph);
             return 1;
         }

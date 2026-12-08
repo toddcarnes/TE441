@@ -95,6 +95,14 @@ typedef enum {
     TE_LOAD_MEMORY = 2  /* Preload native Chebyshev/Poisson payloads into RAM (JPL DE streams) */
 } TeLoadMode;
 
+typedef enum {
+    TE_OK          =  0, /* Success */
+    TE_ERR_INVALID = -1, /* Invalid argument, open failure, out-of-range JED, or unmounted body */
+    TE_ERR_FORMAT  = -2, /* Unrecognized or corrupt binary format */
+    TE_ERR_NOMEM   = -3, /* Memory allocation failed */
+    TE_ERR_IO      = -4  /* I/O error or truncated file/buffer */
+} TeStatus;
+
 /* On-disk container structures (little-endian, 8-byte aligned) */
 typedef struct {
     char     magic[8];     /* "TE441C\0\0" or "TE441P\0\0" */
@@ -145,11 +153,11 @@ typedef struct {
 /*
  * Open any supported ephemeris file (TE441c.bin, TE441p.bin, any of the 26
  * standalone .bin files, or official JPL DE441.eph).
- * Returns 0 on success, or a negative error code:
- *   -1 : invalid arguments or unable to open file
- *   -2 : unrecognized, corrupt, or unsupported file format/version
- *   -3 : memory allocation failure
- *   -4 : truncated or unreadable file payload
+ * Returns TE_OK (0) on success, or a negative TeStatus code:
+ *   TE_ERR_INVALID (-1) : invalid arguments, unknown mode, or unable to open file
+ *   TE_ERR_FORMAT  (-2) : unrecognized, corrupt, or unsupported file format/version
+ *   TE_ERR_NOMEM   (-3) : memory allocation failure
+ *   TE_ERR_IO      (-4) : truncated or unreadable file payload
  */
 int te_open(const char *path, TeLoadMode mode, TeEph *eph);
 
@@ -160,7 +168,7 @@ int te_open(const char *path, TeLoadMode mode, TeEph *eph);
  *     and unmodified until te_close(eph) is called.
  *   - In TE_LOAD_MEMORY mode (and for all Poisson payloads), data is copied
  *     into internal allocations and `buf` may be freed after te_open_memory().
- * Returns 0 on success, or the same negative error codes as te_open().
+ * Returns TE_OK (0) on success, or the same negative TeStatus codes as te_open().
  */
 int te_open_memory(const void *buf, size_t size, TeLoadMode mode, TeEph *eph);
 
@@ -183,7 +191,8 @@ int te_has_body(const TeEph *eph, TeBodyId body_id);
  *   - Bodies 0..8, 10, 13, 14, 15 : Solar System Barycentric (SSB) ICRF J2000.0
  *   - Body 9 (TE_BODY_MOON_GEO)   : Geocentric ICRF J2000.0
  * Pass NULL for vel_kms if only position is needed.
- * Returns 0 on success, -1 if invalid/out-of-range/unsupported body, -4 on I/O error.
+ * Returns TE_OK (0) on success, TE_ERR_INVALID (-1) if invalid/out-of-range/
+ * unmounted body, or TE_ERR_IO (-4) on streaming I/O error.
  */
 int te_eval_body(TeEph *eph, TeBodyId body_id, double jed,
                  double pos_km[3], double vel_kms[3]);
@@ -191,8 +200,11 @@ int te_eval_body(TeEph *eph, TeBodyId body_id, double jed,
 /*
  * Evaluate the relative state (target - center) in ICRF J2000.0 (km, km/s).
  * Accepts any SSB-referenceable body IDs (0..8, 10, 13, 14, 15). Uses a direct
- * lossless fast path when computing Moon relative to Earth (or vice versa).
+ * lossless fast path via TE_BODY_MOON_GEO when computing Moon relative to Earth
+ * (or vice versa), which also works on standalone moon.bin / moon_poisson.bin.
  * Pass NULL for vel_kms if only position is needed.
+ * Returns TE_OK (0) on success, TE_ERR_INVALID (-1) if invalid/out-of-range/
+ * unmounted body, or TE_ERR_IO (-4) on streaming I/O error.
  */
 int te_eval_relative(TeEph *eph, TeBodyId target, TeBodyId center, double jed,
                      double pos_km[3], double vel_kms[3]);
@@ -200,6 +212,8 @@ int te_eval_relative(TeEph *eph, TeBodyId target, TeBodyId center, double jed,
 /*
  * Evaluate Earth Nutations { dpsi, deps } (rad) and optional rates (rad/s).
  * Pass NULL for rate_rads if only angles are needed.
+ * Returns TE_OK (0) on success, TE_ERR_INVALID (-1) if invalid/out-of-range/
+ * unmounted, or TE_ERR_IO (-4) on streaming I/O error.
  */
 int te_eval_nutation(TeEph *eph, double jed,
                      double nut_rad[2], double rate_rads[2]);
@@ -207,6 +221,8 @@ int te_eval_nutation(TeEph *eph, double jed,
 /*
  * Evaluate Lunar Physical Libration 3-1-3 Euler angles { phi, theta, psi } (rad)
  * and optional rates (rad/s). Pass NULL for rate_rads if only angles are needed.
+ * Returns TE_OK (0) on success, TE_ERR_INVALID (-1) if invalid/out-of-range/
+ * unmounted, or TE_ERR_IO (-4) on streaming I/O error.
  */
 int te_eval_libration(TeEph *eph, double jed,
                       double euler_rad[3], double rate_rads[3]);
@@ -214,6 +230,9 @@ int te_eval_libration(TeEph *eph, double jed,
 /*
  * Access embedded/header DE441 physical constants (645 constants for TE441c.bin,
  * TE441p.bin, and DE441.eph; 0 for standalone single-body files).
+ *   - te_const_count() returns the number of mounted constants (0 if invalid).
+ *   - te_const_at() returns a pointer to the entry, or NULL if out of bounds.
+ *   - te_const_find() returns TE_OK (0) if found, or TE_ERR_INVALID (-1) if not.
  */
 size_t te_const_count(const TeEph *eph);
 const TeConstEntry *te_const_at(const TeEph *eph, size_t index);
@@ -229,6 +248,7 @@ int te_body_from_naif(int naif_id);
 /* Human-readable names for diagnostics */
 const char *te_body_name(TeBodyId body_id);
 const char *te_file_kind_name(TeFileKind kind);
+const char *te_status_name(int status);
 
 #ifdef __cplusplus
 }

@@ -44,11 +44,12 @@ extern "C" {
 extern const double GM_ICRF_TO_J2000_ECLIP[3][3];
 
 /* Convert ICRF Cartesian state (km, km/s) to J2000 mean-ecliptic equinoctial
- * elements (a [AU], lambda [rad], k, h, q, p) using gravitational parameter mu. */
-void gm_state_to_equinoctial(const double pos_icrf[3], const double vel_icrf[3],
-                             double mu_km3s2, double *a_au, double *lam_rad,
-                             double *k_eq, double *h_eq, double *q_eq,
-                             double *p_eq);
+ * elements (a [AU], lambda [rad], k, h, q, p) using gravitational parameter mu.
+ * Returns 0 on success, -1 on degenerate/invalid inputs. */
+int gm_state_to_equinoctial(const double pos_icrf[3], const double vel_icrf[3],
+                            double mu_km3s2, double *a_au, double *lam_rad,
+                            double *k_eq, double *h_eq, double *q_eq,
+                            double *p_eq);
 
 /* In-place lower-triangular Cholesky factorization A = L L^T (n x n row-major).
  * Returns 0 on success, -1 if matrix is not symmetric positive definite. */
@@ -57,8 +58,9 @@ int gm_cholesky_factor(int n, double *A);
 /* Solve (L L^T) x = b given Cholesky factor L from gm_cholesky_factor(). */
 void gm_cholesky_solve(int n, const double *L, const double *b, double *x);
 
-/* In-place radix-2 Cooley-Tukey complex FFT (n must be a power of 2). */
-void gm_fft_radix2(int n, double *re, double *im);
+/* In-place radix-2 Cooley-Tukey complex FFT (n must be a positive power of 2).
+ * Returns 0 on success, -1 if arguments are invalid. */
+int gm_fft_radix2(int n, double *re, double *im);
 
 /* Hann-windowed Fourier projection power at frequency `freq_cy_yr` (cycles/yr). */
 double gm_hann_proj_power(int n, const double *t_yr, const double *sig,
@@ -85,10 +87,11 @@ void gm_freq_basis_free(GmFreqBasis *fb);
 void gm_freq_basis_add(GmFreqBasis *fb, double freq_cy_yr, uint32_t deg);
 
 /* Extract up to `max_new` dominant residual frequencies via Hann-windowed FFT
- * + NAFF golden-section refinement and insert them into `fb`. */
-void gm_add_residual_naff_freqs(GmFreqBasis *fb, int n_samples,
-                                const double *t_yr, const double *res,
-                                int max_new, uint32_t deg, int n_fft);
+ * + NAFF golden-section refinement and insert them into `fb`.
+ * Returns 0 on success, -1 on invalid args, -3 on OOM. */
+int gm_add_residual_naff_freqs(GmFreqBasis *fb, int n_samples,
+                               const double *t_yr, const double *res,
+                               int max_new, uint32_t deg, int n_fft);
 
 /* Assemble and solve ridge-regularized normal equations (X^T X + alpha*I) C = X^T Y
  * for `n_targets` target series simultaneously. Caller frees `*out_coeffs_flat`. */
@@ -99,17 +102,18 @@ int gm_fit_freq_basis_cholesky(int n_samples, const double *t_yr,
                                int *out_n_cols, double **out_coeffs_flat);
 
 /* Evaluate residuals `out_res[k][i] = targets[k][i] - model[k][i]` for the
- * first `n_eval` targets (n_eval <= n_targets). */
-void gm_eval_freq_basis_residuals(int n_samples, const double *t_yr,
-                                  const double *tau, int n_eval,
-                                  double *const *targets, const GmFreqBasis *fb,
-                                  int poly_deg, int n_cols,
-                                  const double *coeffs_flat, double **out_res);
+ * first `n_eval` targets (0 <= n_eval <= 8). Returns 0 on success, -1 on invalid args. */
+int gm_eval_freq_basis_residuals(int n_samples, const double *t_yr,
+                                 const double *tau, int n_eval,
+                                 double *const *targets, const GmFreqBasis *fb,
+                                 int poly_deg, int n_cols,
+                                 const double *coeffs_flat, double **out_res);
 
 /* Measure empirical 30-kyr mean motion (cycles/Julian yr) of `body_id` from
- * an open `TeEph` (SSB if heliocentric == 0, else relative to Sun). */
-double gm_measure_mean_motion(TeEph *eph, TeBodyId body_id, int heliocentric,
-                              double mu_km3s2, int n_pts);
+ * an open `TeEph` (SSB if heliocentric == 0, else relative to Sun).
+ * Returns 0 on success, -1 on invalid args or evaluation failure. */
+int gm_measure_mean_motion(TeEph *eph, TeBodyId body_id, int heliocentric,
+                           double mu_km3s2, int n_pts, double *out_n_cy_yr);
 
 /* Verify a written standalone `.bin` file against `ref_eph` directly through
  * `te_open()` / `te_eval_body()` across `n_epochs` off-grid epochs. */

@@ -51,8 +51,18 @@ int main(int argc, char **argv) {
     for (int i = 0; i < TE_N_SLOTS; ++i) {
       const TeChebBodySpec *spec = te_cheb_spec_by_id((TeBodyId)i);
       const TeCatalogEntry *ce = te_catalog_for_body((TeBodyId)i, 1);
+      if (!spec || !ce) {
+        fprintf(stderr, "ERROR: missing catalog entry for slot %d\n", i);
+        rc = 1;
+        continue;
+      }
       char out_path[512];
-      snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+      int n = snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+      if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        fprintf(stderr, "ERROR: output path too long for %s\n", ce->rel_path);
+        rc = 1;
+        continue;
+      }
       if (te_cheb_build_from_eph(spec, eph_path, out_path, 1) != 0)
         rc = 1;
     }
@@ -65,11 +75,19 @@ int main(int argc, char **argv) {
     return 1;
   }
   const TeCatalogEntry *ce = te_catalog_for_body(spec->body_id, 1);
+  if (!ce) {
+    fprintf(stderr, "ERROR: missing catalog entry for '%s'\n", target);
+    return 1;
+  }
   char out_path[512];
-  if (has_bin_suffix(out_arg))
-    snprintf(out_path, sizeof(out_path), "%s", out_arg);
-  else
-    snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+  int n = has_bin_suffix(out_arg)
+              ? snprintf(out_path, sizeof(out_path), "%s", out_arg)
+              : snprintf(out_path, sizeof(out_path), "%s/%s", out_arg,
+                         ce->rel_path);
+  if (n < 0 || (size_t)n >= sizeof(out_path)) {
+    fprintf(stderr, "ERROR: output path too long\n");
+    return 1;
+  }
 
   return (te_cheb_build_from_eph(spec, eph_path, out_path, 1) == 0) ? 0 : 1;
 }

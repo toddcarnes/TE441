@@ -151,13 +151,17 @@ static int build_one_outer(const OuterSpec *sp, const char *eph_path,
   double t_mid = 0.5 * (t_start + t_end);
   double t_half_yr = 0.5 * (t_end - t_start) / GM_JULIAN_YEAR;
 
-  double f_J = gm_measure_mean_motion(&eph, TE_BODY_JUPITER, 0, GM_MU_SSB, 20001);
-  double f_S = gm_measure_mean_motion(&eph, TE_BODY_SATURN, 0, GM_MU_SSB, 15001);
-  double f_U = gm_measure_mean_motion(&eph, TE_BODY_URANUS, 0, GM_MU_SSB, 10001);
-  double f_N = gm_measure_mean_motion(&eph, TE_BODY_NEPTUNE, 0, GM_MU_SSB, 10001);
-  double f_P = sp->include_pluto_harmonics
-                   ? gm_measure_mean_motion(&eph, TE_BODY_PLUTO, 0, GM_MU_SSB, 10001)
-                   : 0.0;
+  double f_J = 0.0, f_S = 0.0, f_U = 0.0, f_N = 0.0, f_P = 0.0;
+  if (gm_measure_mean_motion(&eph, TE_BODY_JUPITER, 0, GM_MU_SSB, 20001, &f_J) != 0 ||
+      gm_measure_mean_motion(&eph, TE_BODY_SATURN, 0, GM_MU_SSB, 15001, &f_S) != 0 ||
+      gm_measure_mean_motion(&eph, TE_BODY_URANUS, 0, GM_MU_SSB, 10001, &f_U) != 0 ||
+      gm_measure_mean_motion(&eph, TE_BODY_NEPTUNE, 0, GM_MU_SSB, 10001, &f_N) != 0 ||
+      (sp->include_pluto_harmonics &&
+       gm_measure_mean_motion(&eph, TE_BODY_PLUTO, 0, GM_MU_SSB, 10001, &f_P) != 0)) {
+    fprintf(stderr, "ERROR: failed measuring outer-planet mean motions\n");
+    te_close(&eph);
+    return -1;
+  }
 
   int n_s = sp->n_samples;
   double *t_yr = (double *)malloc((size_t)n_s * sizeof(double));
@@ -189,8 +193,11 @@ static int build_one_outer(const OuterSpec *sp, const char *eph_path,
       goto fail;
     }
     double a_au, lam_rad, k_eq, h_eq, q_eq, p_eq;
-    gm_state_to_equinoctial(pos, vel, sp->mu_km3s2, &a_au, &lam_rad, &k_eq,
-                            &h_eq, &q_eq, &p_eq);
+    if (gm_state_to_equinoctial(pos, vel, sp->mu_km3s2, &a_au, &lam_rad, &k_eq,
+                                &h_eq, &q_eq, &p_eq) != 0) {
+      fprintf(stderr, "ERROR: equinoctial conversion failed at JED %.2f\n", jed);
+      goto fail;
+    }
     if (i > 0) {
       double dl = lam_rad - prev_lam;
       if (dl > M_PI) unwrap_off -= GM_TWO_PI;
@@ -228,20 +235,34 @@ static int build_one_outer(const OuterSpec *sp, const char *eph_path,
   /* Optional iterative NAFF residual refinement rounds */
   if (sp->n_naff_rounds > 0) {
     double *res[4] = {0};
-    for (int e = 0; e < 4; ++e)
+    int res_ok = 1;
+    for (int e = 0; e < 4; ++e) {
       res[e] = (double *)malloc((size_t)n_s * sizeof(double));
+      if (!res[e]) res_ok = 0;
+    }
+    if (!res_ok) {
+      for (int e = 0; e < 4; ++e) free(res[e]);
+      free(coeffs_flat);
+      gm_freq_basis_free(&fb);
+      goto fail;
+    }
     for (int rnd = 0; rnd < sp->n_naff_rounds; ++rnd) {
-      gm_eval_freq_basis_residuals(n_s, t_yr, tau, 4, elem, &fb, sp->poly_deg,
-                                   n_cols, coeffs_flat, res);
+      if (gm_eval_freq_basis_residuals(n_s, t_yr, tau, 4, elem, &fb,
+                                       sp->poly_deg, n_cols, coeffs_flat,
+                                       res) != 0 ||
+          gm_add_residual_naff_freqs(&fb, n_s, t_yr, res[1], 30, 1u, sp->n_fft) != 0 ||
+          gm_add_residual_naff_freqs(&fb, n_s, t_yr, res[2], 20, 1u, sp->n_fft) != 0 ||
+          gm_add_residual_naff_freqs(&fb, n_s, t_yr, res[3], 20, 1u, sp->n_fft) != 0 ||
+          gm_add_residual_naff_freqs(&fb, n_s, t_yr, res[0], 15, 1u, sp->n_fft) != 0) {
+        for (int e = 0; e < 4; ++e) free(res[e]);
+        free(coeffs_flat);
+        gm_freq_basis_free(&fb);
+        goto fail;
+      }
       int prev_c = fb.count;
-      gm_add_residual_naff_freqs(&fb, n_s, t_yr, res[1], 30, 1u, sp->n_fft);
-      gm_add_residual_naff_freqs(&fb, n_s, t_yr, res[2], 20, 1u, sp->n_fft);
-      gm_add_residual_naff_freqs(&fb, n_s, t_yr, res[3], 20, 1u, sp->n_fft);
-      gm_add_residual_naff_freqs(&fb, n_s, t_yr, res[0], 15, 1u, sp->n_fft);
       free(coeffs_flat);
       coeffs_flat = NULL;
-      printf("NAFF round %d (+%d freqs -> %d total)...\n", rnd + 1,
-             fb.count - prev_c, fb.count);
+      printf("NAFF round %d (%d freqs total)...\n", rnd + 1, prev_c);
       if (gm_fit_freq_basis_cholesky(n_s, t_yr, tau, 6, elem, &fb, sp->poly_deg,
                                      RIDGE_ALPHA, &n_cols, &coeffs_flat) != 0) {
         for (int e = 0; e < 4; ++e) free(res[e]);
@@ -301,6 +322,12 @@ static int build_one_outer(const OuterSpec *sp, const char *eph_path,
   }
 
   const TeCatalogEntry *ce = te_catalog_for_body(sp->body_id, 0);
+  if (!ce) {
+    fprintf(stderr, "ERROR: missing catalog entry for %s\n", sp->cli_name);
+    free(coeffs_flat);
+    gm_freq_basis_free(&fb);
+    goto fail;
+  }
   OuterPoisHdr hdr;
   memset(&hdr, 0, sizeof(hdr));
   memcpy(hdr.magic, ce->magic, 8u);
@@ -313,7 +340,12 @@ static int build_one_outer(const OuterSpec *sp, const char *eph_path,
   hdr.t_mid = t_mid;
   hdr.t_half_yr = t_half_yr;
 
-  te_ensure_parent_dirs(out_path);
+  if (te_ensure_parent_dirs(out_path) != 0) {
+    fprintf(stderr, "ERROR: failed creating parent directories for %s\n", out_path);
+    free(coeffs_flat);
+    gm_freq_basis_free(&fb);
+    goto fail;
+  }
   FILE *out = fopen(out_path, "wb");
   if (!out) {
     perror("open output");
@@ -390,8 +422,19 @@ int main(int argc, char **argv) {
     int rc = 0;
     for (int i = 0; i < 5; ++i) {
       const TeCatalogEntry *ce = te_catalog_for_body(OUTER_SPECS[i].body_id, 0);
+      if (!ce) {
+        fprintf(stderr, "ERROR: missing catalog entry for %s\n",
+                OUTER_SPECS[i].cli_name);
+        rc = 1;
+        continue;
+      }
       char out_path[512];
-      snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+      int n = snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+      if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        fprintf(stderr, "ERROR: output path too long for %s\n", ce->rel_path);
+        rc = 1;
+        continue;
+      }
       if (build_one_outer(&OUTER_SPECS[i], eph_path, out_path) != 0)
         rc = 1;
     }
@@ -401,11 +444,20 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 5; ++i) {
     if (strcmp(target, OUTER_SPECS[i].cli_name) == 0) {
       const TeCatalogEntry *ce = te_catalog_for_body(OUTER_SPECS[i].body_id, 0);
+      if (!ce) {
+        fprintf(stderr, "ERROR: missing catalog entry for %s\n",
+                OUTER_SPECS[i].cli_name);
+        return 1;
+      }
       char out_path[512];
-      if (has_bin_suffix(out_arg))
-        snprintf(out_path, sizeof(out_path), "%s", out_arg);
-      else
-        snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+      int n = has_bin_suffix(out_arg)
+                  ? snprintf(out_path, sizeof(out_path), "%s", out_arg)
+                  : snprintf(out_path, sizeof(out_path), "%s/%s", out_arg,
+                             ce->rel_path);
+      if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        fprintf(stderr, "ERROR: output path too long\n");
+        return 1;
+      }
       return (build_one_outer(&OUTER_SPECS[i], eph_path, out_path) == 0) ? 0 : 1;
     }
   }

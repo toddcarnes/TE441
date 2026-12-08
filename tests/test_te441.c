@@ -289,6 +289,159 @@ static void test_malformed_inputs(const char *valid_tep_path) {
               "reject overflowing JPL ipt multiplication");
         te_close(&bad);
     }
+
+    /* 8. te_status_name() coverage */
+    check(strcmp(te_status_name(TE_OK), "OK") == 0, "te_status_name(TE_OK)");
+    check(te_status_name(TE_ERR_INVALID)[0] != '\0', "te_status_name(TE_ERR_INVALID)");
+    check(te_status_name(TE_ERR_FORMAT)[0] != '\0', "te_status_name(TE_ERR_FORMAT)");
+    check(te_status_name(TE_ERR_NOMEM)[0] != '\0', "te_status_name(TE_ERR_NOMEM)");
+    check(te_status_name(TE_ERR_IO)[0] != '\0', "te_status_name(TE_ERR_IO)");
+    check(strcmp(te_status_name(-99), "Unknown error") == 0, "te_status_name(unknown)");
+
+    /* 9. Invalid TeLoadMode, zero-sized TOC entry, truncated bundle (-4), au_km <= 0, flags/const_offset */
+    {
+        unsigned char buf[sizeof(TeContainerHeader) + sizeof(TeTocEntry) + 128];
+        memset(buf, 0, sizeof(buf));
+        TeContainerHeader h = hdr;
+        h.flags = 0u;
+        h.n_entries = 1u;
+        h.n_constants = 0u;
+        h.const_offset = 0u;
+        TeTocEntry t = toc[10];
+        t.byte_offset = sizeof(TeContainerHeader) + sizeof(TeTocEntry);
+        t.byte_size = 0u; /* zero-sized TOC entry must be rejected */
+        memcpy(buf, &h, sizeof(h));
+        memcpy(buf + sizeof(h), &t, sizeof(t));
+        check(te_open_memory(buf, sizeof(buf), (TeLoadMode)99, &bad) == TE_ERR_INVALID,
+              "reject invalid TeLoadMode");
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) == TE_ERR_FORMAT,
+              "reject zero-sized TOC entry");
+
+        /* Truncated bundle TOC slice -> TE_ERR_IO */
+        t.byte_size = 99999u;
+        memcpy(buf + sizeof(h), &t, sizeof(t));
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) == TE_ERR_IO,
+              "truncated TOC slice returns TE_ERR_IO");
+
+        /* au_km <= 0 -> TE_ERR_FORMAT */
+        t.byte_size = 128u;
+        h.au_km = 0.0;
+        memcpy(buf, &h, sizeof(h));
+        memcpy(buf + sizeof(h), &t, sizeof(t));
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) == TE_ERR_FORMAT,
+              "reject bundle au_km <= 0");
+
+        /* flags & 1 with n_constants > 0 and const_offset == 0 -> TE_ERR_FORMAT */
+        h.au_km = TE441_DE441_AU_KM;
+        h.flags = 1u;
+        h.n_constants = 1u;
+        h.const_offset = 0u;
+        memcpy(buf, &h, sizeof(h));
+        check(te_open_memory(buf, sizeof(buf), TE_LOAD_AUTO, &bad) == TE_ERR_FORMAT,
+              "reject flags=1 with const_offset=0");
+        te_close(&bad);
+    }
+
+    /* 10. NaN coefficient in equinoctial Poisson is rejected (does not return NaN) */
+    {
+        unsigned char jup_p[sizeof(OuterPoisHdr) + 6 * sizeof(double)];
+        memset(jup_p, 0, sizeof(jup_p));
+        OuterPoisHdr oh;
+        memset(&oh, 0, sizeof(oh));
+        memcpy(oh.magic, "JUPTPOIS", 8);
+        oh.version = 1u;
+        oh.poly_deg = 0u;
+        oh.n_freqs = 0u;
+        oh.n_cols = 1u;
+        oh.t_start = 2451545.0;
+        oh.t_end = 2451555.0;
+        oh.t_mid = 2451550.0;
+        oh.t_half_yr = 1.0;
+        double coeffs[6] = { 5.2, 0.0, strtod("NAN", NULL), 0.0, 0.0, 0.0 };
+        memcpy(jup_p, &oh, sizeof(oh));
+        memcpy(jup_p + sizeof(oh), coeffs, sizeof(coeffs));
+        check(te_open_memory(jup_p, sizeof(jup_p), TE_LOAD_AUTO, &bad) == TE_OK,
+              "open synthetic JUPTPOIS with NaN k_eq");
+        double p[3];
+        check(te_eval_body(&bad, TE_BODY_JUPITER, 2451550.0, p, NULL) == TE_ERR_INVALID,
+              "reject NaN eccentricity in equinoctial Poisson");
+        te_close(&bad);
+    }
+
+    /* 11. te_eval_relative: unmounted target==center fails; SSB==SSB & standalone moon fast path work */
+    {
+        unsigned char moon_c[sizeof(ChebPayloadHdr) + 3 * 2 * sizeof(double)];
+        memset(moon_c, 0, sizeof(moon_c));
+        ChebPayloadHdr mh;
+        memset(&mh, 0, sizeof(mh));
+        memcpy(mh.magic, "MOONCHEB", 8);
+        mh.version = 1u;
+        mh.n_blocks = 1u;
+        mh.n_coeff = 2u;
+        mh.t_start = 2451545.0;
+        mh.t_end = 2451555.0;
+        mh.block_days = 10.0;
+        double mc[6] = { 100.0, 0.0, 200.0, 0.0, 300.0, 0.0 };
+        memcpy(moon_c, &mh, sizeof(mh));
+        memcpy(moon_c + sizeof(mh), mc, sizeof(mc));
+        check(te_open_memory(moon_c, sizeof(moon_c), TE_LOAD_AUTO, &bad) == TE_OK,
+              "open standalone MOONCHEB for relative tests");
+        double p[3];
+        check(te_eval_relative(&bad, TE_BODY_MARS, TE_BODY_MARS, 2451550.0, p, NULL) == TE_ERR_INVALID,
+              "relative unmounted target==center rejected");
+        check(te_eval_relative(&bad, TE_BODY_SSB, TE_BODY_SSB, 2451550.0, p, NULL) == TE_OK &&
+              p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0,
+              "relative SSB==SSB allowed");
+        check(te_eval_relative(&bad, TE_BODY_MOON_SSB, TE_BODY_EARTH_SSB, 2451550.0, p, NULL) == TE_OK &&
+              fabs(p[0] - 100.0) < 1e-12,
+              "relative MOON_SSB-EARTH_SSB works on standalone MOONCHEB");
+        te_close(&bad);
+    }
+
+    /* 12. te_eval_nutation respects container span & te_pack_bundle_memory rejects bad metadata */
+    {
+        unsigned char nut_c[sizeof(ChebPayloadHdr) + 2 * 2 * sizeof(double)];
+        memset(nut_c, 0, sizeof(nut_c));
+        ChebPayloadHdr nh;
+        memset(&nh, 0, sizeof(nh));
+        memcpy(nh.magic, "NUT_CHEB", 8);
+        nh.version = 1u;
+        nh.n_blocks = 1u;
+        nh.n_coeff = 2u;
+        nh.t_start = 2451500.0;
+        nh.t_end = 2451600.0;
+        nh.block_days = 100.0;
+        memcpy(nut_c, &nh, sizeof(nh));
+
+        const TePackMemPayload item = { TE_BODY_NUTATION, nut_c, sizeof(nut_c) };
+        unsigned char *bun = NULL;
+        size_t bun_sz = 0;
+        TeConstEntry dummy_c = { "AU", TE441_DE441_AU_KM };
+        check(te_pack_bundle_memory(1, &item, 1, 2451545.0, 2451555.0,
+                                    0.0, TE441_DE441_EMRAT, NULL, 0u,
+                                    &bun, &bun_sz) == TE_ERR_INVALID,
+              "pack_bundle_memory rejects au_km <= 0");
+        check(te_pack_bundle_memory(1, &item, 1, 2451545.0, 2451555.0,
+                                    TE441_DE441_AU_KM, TE441_DE441_EMRAT,
+                                    &dummy_c, 5000u, &bun, &bun_sz) == TE_ERR_INVALID,
+              "pack_bundle_memory rejects n_consts > 4096");
+        /* Valid narrower container span [2451545, 2451555] than slot [2451500, 2451600] */
+        check(te_pack_bundle_memory(1, &item, 1, 2451545.0, 2451555.0,
+                                    TE441_DE441_AU_KM, TE441_DE441_EMRAT,
+                                    NULL, 0u, &bun, &bun_sz) == TE_OK && bun != NULL,
+              "pack_bundle_memory narrow container span");
+        if (bun) {
+            check(te_open_memory(bun, bun_sz, TE_LOAD_AUTO, &bad) == TE_OK,
+                  "open narrow-span NUT_CHEB bundle");
+            double nv[2];
+            check(te_eval_nutation(&bad, 2451520.0, nv, NULL) == TE_ERR_INVALID,
+                  "te_eval_nutation rejects epoch outside container span");
+            check(te_eval_nutation(&bad, 2451550.0, nv, NULL) == TE_OK,
+                  "te_eval_nutation accepts epoch inside container span");
+            te_close(&bad);
+            free(bun);
+        }
+    }
 }
 
 /* Hermetic in-memory tests exercising te_open_memory() across all formats

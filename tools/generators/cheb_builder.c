@@ -185,7 +185,8 @@ static void prepare_dct(uint32_t n_coeff, double *nodes, double *dct) {
 
 static void eval_block_val(const double *c_blk, int n_comp, uint32_t n_coeff,
                            double t0, double t1, double jed, double *val) {
-  double x = 2.0 * (jed - t0) / (t1 - t0) - 1.0;
+  double span = t1 - t0;
+  double x = (span > 0.0) ? (2.0 * (jed - t0) / span - 1.0) : 0.0;
   if (x < -1.0) x = -1.0;
   if (x > 1.0) x = 1.0;
   double two_x = 2.0 * x;
@@ -220,9 +221,12 @@ static int sweep_one_candidate(int n_comp, TeChebMetric metric, double t_start,
                                uint32_t n_coeff, uint32_t sweep_epochs,
                                TeChebSampleFn sample_fn, void *ctx,
                                double *out_rms, double *out_max) {
+  if (sweep_epochs == 0u || !(t_end > t_start) || !(block_days > 0.0) ||
+      n_coeff == 0u || n_coeff > CHEB_MAX_COEFF)
+    return -1;
   double span = t_end - t_start;
   uint32_t nb = (uint32_t)ceil(span / block_days);
-  if (nb == 0u || n_coeff == 0u || n_coeff > CHEB_MAX_COEFF)
+  if (nb == 0u)
     return -1;
 
   double nodes[CHEB_MAX_COEFF];
@@ -518,7 +522,12 @@ int te_cheb_build_from_eph(const TeChebBodySpec *spec, const char *eph_path,
     return rc;
   }
 
-  te_ensure_parent_dirs(out_path);
+  if (te_ensure_parent_dirs(out_path) != 0) {
+    fprintf(stderr, "ERROR: failed creating parent directories for %s\n",
+            out_path);
+    free(res.payload_buf);
+    return -1;
+  }
   FILE *fp = fopen(out_path, "wb");
   if (!fp) {
     perror("open output");

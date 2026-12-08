@@ -34,6 +34,7 @@
 #ifndef TE441_GEN_MKDIR_H
 #define TE441_GEN_MKDIR_H
 
+#include <errno.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -55,14 +56,15 @@
 /*
  * Recursively create all parent directories of `filepath` (equivalent to
  * `mkdir -p $(dirname filepath)`), ignoring existing directories.
+ * Returns 0 on success, or -1 if the path is invalid/too long or mkdir fails.
  */
-static inline TE_MAYBE_UNUSED void te_ensure_parent_dirs(const char *filepath) {
+static inline TE_MAYBE_UNUSED int te_ensure_parent_dirs(const char *filepath) {
   if (!filepath)
-    return;
+    return -1;
   char buf[1024];
   size_t len = strlen(filepath);
   if (len == 0 || len >= sizeof(buf))
-    return;
+    return -1;
   memcpy(buf, filepath, len + 1);
   for (size_t i = 1; i < len; ++i) {
     if (buf[i] == '/' || buf[i] == '\\') {
@@ -70,10 +72,12 @@ static inline TE_MAYBE_UNUSED void te_ensure_parent_dirs(const char *filepath) {
         continue; /* Windows drive root C:\ */
       char saved = buf[i];
       buf[i] = '\0';
-      (void)TE_MKDIR(buf);
+      if (TE_MKDIR(buf) != 0 && errno != EEXIST)
+        return -1;
       buf[i] = saved;
     }
   }
+  return 0;
 }
 
 #endif /* TE441_GEN_MKDIR_H */

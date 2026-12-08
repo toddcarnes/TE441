@@ -124,7 +124,12 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
   double f_mean[8] = {0};
   for (int p = 0; p < 8; ++p) {
     double mu = (p == (int)sp->body_id) ? sp->mu_helio : GM_MU_SUN;
-    f_mean[p] = gm_measure_mean_motion(&eph, (TeBodyId)p, 1, mu, mm_pts[p]);
+    if (gm_measure_mean_motion(&eph, (TeBodyId)p, 1, mu, mm_pts[p],
+                               &f_mean[p]) != 0) {
+      fprintf(stderr, "ERROR: failed measuring mean motion for body %d\n", p);
+      te_close(&eph);
+      return -1;
+    }
   }
 
   /* ---- Step 1: Fit embedded Sun SSB ICRF Cartesian Poisson model ---- */
@@ -193,11 +198,35 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
   /* 2 NAFF rounds on Sun X, Y residuals */
   double *sres[2] = {(double *)malloc((size_t)ns * sizeof(double)),
                      (double *)malloc((size_t)ns * sizeof(double))};
+  if (!sres[0] || !sres[1]) {
+    free(sres[0]);
+    free(sres[1]);
+    free(sun_coeffs);
+    gm_freq_basis_free(&sun_fb);
+    free(st_yr);
+    free(stau);
+    for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
+    te_close(&eph);
+    return -3;
+  }
   for (int srnd = 0; srnd < 2; ++srnd) {
-    gm_eval_freq_basis_residuals(ns, st_yr, stau, 2, sun_xyz, &sun_fb,
-                                 sp->sun_poly_deg, n_sun_cols, sun_coeffs, sres);
-    gm_add_residual_naff_freqs(&sun_fb, ns, st_yr, sres[0], 30, 1u, sp->n_fft);
-    gm_add_residual_naff_freqs(&sun_fb, ns, st_yr, sres[1], 20, 1u, sp->n_fft);
+    if (gm_eval_freq_basis_residuals(ns, st_yr, stau, 2, sun_xyz, &sun_fb,
+                                     sp->sun_poly_deg, n_sun_cols, sun_coeffs,
+                                     sres) != 0 ||
+        gm_add_residual_naff_freqs(&sun_fb, ns, st_yr, sres[0], 30, 1u,
+                                   sp->n_fft) != 0 ||
+        gm_add_residual_naff_freqs(&sun_fb, ns, st_yr, sres[1], 20, 1u,
+                                   sp->n_fft) != 0) {
+      free(sres[0]);
+      free(sres[1]);
+      free(sun_coeffs);
+      gm_freq_basis_free(&sun_fb);
+      free(st_yr);
+      free(stau);
+      for (int a = 0; a < 3; ++a) free(sun_xyz[a]);
+      te_close(&eph);
+      return -1;
+    }
     free(sun_coeffs);
     sun_coeffs = NULL;
     if (gm_fit_freq_basis_cholesky(ns, st_yr, stau, 3, sun_xyz, &sun_fb,
@@ -294,8 +323,16 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
       return -1;
     }
     double a_au, lam_rad, k_eq, h_eq, q_eq, p_eq;
-    gm_state_to_equinoctial(pos, vel, sp->mu_helio, &a_au, &lam_rad, &k_eq,
-                            &h_eq, &q_eq, &p_eq);
+    if (gm_state_to_equinoctial(pos, vel, sp->mu_helio, &a_au, &lam_rad, &k_eq,
+                                &h_eq, &q_eq, &p_eq) != 0) {
+      free(t_yr);
+      free(tau);
+      for (int e = 0; e < 6; ++e) free(elem[e]);
+      free(sun_coeffs);
+      gm_freq_basis_free(&sun_fb);
+      te_close(&eph);
+      return -1;
+    }
     if (i > 0) {
       double dl = lam_rad - prev_lam;
       if (dl > M_PI) unwrap_off -= GM_TWO_PI;
@@ -341,15 +378,41 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
 
   /* 3 rounds of NAFF residual refinement on planet equinoctial elements */
   double *pres[4] = {0};
-  for (int e = 0; e < 4; ++e)
+  int pres_ok = 1;
+  for (int e = 0; e < 4; ++e) {
     pres[e] = (double *)malloc((size_t)np * sizeof(double));
+    if (!pres[e]) pres_ok = 0;
+  }
+  if (!pres_ok) {
+    for (int e = 0; e < 4; ++e) free(pres[e]);
+    free(coeffs_flat);
+    gm_freq_basis_free(&fb);
+    free(t_yr);
+    free(tau);
+    for (int e = 0; e < 6; ++e) free(elem[e]);
+    free(sun_coeffs);
+    gm_freq_basis_free(&sun_fb);
+    te_close(&eph);
+    return -3;
+  }
   for (int rnd = 0; rnd < 3; ++rnd) {
-    gm_eval_freq_basis_residuals(np, t_yr, tau, 4, elem, &fb, sp->poly_deg,
-                                 n_cols, coeffs_flat, pres);
-    gm_add_residual_naff_freqs(&fb, np, t_yr, pres[1], 30, 1u, sp->n_fft);
-    gm_add_residual_naff_freqs(&fb, np, t_yr, pres[2], 20, 1u, sp->n_fft);
-    gm_add_residual_naff_freqs(&fb, np, t_yr, pres[3], 20, 1u, sp->n_fft);
-    gm_add_residual_naff_freqs(&fb, np, t_yr, pres[0], 15, 1u, sp->n_fft);
+    if (gm_eval_freq_basis_residuals(np, t_yr, tau, 4, elem, &fb, sp->poly_deg,
+                                     n_cols, coeffs_flat, pres) != 0 ||
+        gm_add_residual_naff_freqs(&fb, np, t_yr, pres[1], 30, 1u, sp->n_fft) != 0 ||
+        gm_add_residual_naff_freqs(&fb, np, t_yr, pres[2], 20, 1u, sp->n_fft) != 0 ||
+        gm_add_residual_naff_freqs(&fb, np, t_yr, pres[3], 20, 1u, sp->n_fft) != 0 ||
+        gm_add_residual_naff_freqs(&fb, np, t_yr, pres[0], 15, 1u, sp->n_fft) != 0) {
+      for (int e = 0; e < 4; ++e) free(pres[e]);
+      free(coeffs_flat);
+      gm_freq_basis_free(&fb);
+      free(t_yr);
+      free(tau);
+      for (int e = 0; e < 6; ++e) free(elem[e]);
+      free(sun_coeffs);
+      gm_freq_basis_free(&sun_fb);
+      te_close(&eph);
+      return -1;
+    }
     free(coeffs_flat);
     coeffs_flat = NULL;
     if (gm_fit_freq_basis_cholesky(np, t_yr, tau, 6, elem, &fb, sp->poly_deg,
@@ -421,6 +484,18 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
   }
 
   const TeCatalogEntry *ce = te_catalog_for_body(sp->body_id, 0);
+  if (!ce) {
+    fprintf(stderr, "ERROR: missing catalog entry for %s\n", sp->cli_name);
+    free(coeffs_flat);
+    free(sun_coeffs);
+    gm_freq_basis_free(&fb);
+    gm_freq_basis_free(&sun_fb);
+    free(t_yr);
+    free(tau);
+    for (int e = 0; e < 6; ++e) free(elem[e]);
+    te_close(&eph);
+    return -1;
+  }
   InnerPoisHdr hdr;
   memset(&hdr, 0, sizeof(hdr));
   memcpy(hdr.magic, ce->magic, 8u);
@@ -436,21 +511,22 @@ static int build_one_inner(const InnerSpec *sp, const char *eph_path,
   hdr.t_mid = t_mid;
   hdr.t_half_yr = t_half_yr;
 
-  te_ensure_parent_dirs(out_path);
-  FILE *out = fopen(out_path, "wb");
   int wok = 0;
-  if (out) {
-    wok = (fwrite(&hdr, sizeof(hdr), 1, out) == 1 &&
-           fwrite(fb.list, sizeof(EquinPoisFreq), (size_t)fb.count, out) ==
-               (size_t)fb.count &&
-           fwrite(coeffs_flat, sizeof(double), 6u * (size_t)n_cols, out) ==
-               6u * (size_t)n_cols &&
-           fwrite(sun_fb.list, sizeof(EquinPoisFreq), (size_t)sun_fb.count,
-                  out) == (size_t)sun_fb.count &&
-           fwrite(sun_coeffs, sizeof(double), 3u * (size_t)n_sun_cols, out) ==
-               3u * (size_t)n_sun_cols);
-    if (fclose(out) != 0)
-      wok = 0;
+  if (te_ensure_parent_dirs(out_path) == 0) {
+    FILE *out = fopen(out_path, "wb");
+    if (out) {
+      wok = (fwrite(&hdr, sizeof(hdr), 1, out) == 1 &&
+             fwrite(fb.list, sizeof(EquinPoisFreq), (size_t)fb.count, out) ==
+                 (size_t)fb.count &&
+             fwrite(coeffs_flat, sizeof(double), 6u * (size_t)n_cols, out) ==
+                 6u * (size_t)n_cols &&
+             fwrite(sun_fb.list, sizeof(EquinPoisFreq), (size_t)sun_fb.count,
+                    out) == (size_t)sun_fb.count &&
+             fwrite(sun_coeffs, sizeof(double), 3u * (size_t)n_sun_cols, out) ==
+                 3u * (size_t)n_sun_cols);
+      if (fclose(out) != 0)
+        wok = 0;
+    }
   }
 
   size_t total_bytes =
@@ -512,8 +588,19 @@ int main(int argc, char **argv) {
     int rc = 0;
     for (int i = 0; i < 4; ++i) {
       const TeCatalogEntry *ce = te_catalog_for_body(INNER_SPECS[i].body_id, 0);
+      if (!ce) {
+        fprintf(stderr, "ERROR: missing catalog entry for %s\n",
+                INNER_SPECS[i].cli_name);
+        rc = 1;
+        continue;
+      }
       char out_path[512];
-      snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+      int n = snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+      if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        fprintf(stderr, "ERROR: output path too long for %s\n", ce->rel_path);
+        rc = 1;
+        continue;
+      }
       if (build_one_inner(&INNER_SPECS[i], eph_path, out_path) != 0)
         rc = 1;
     }
@@ -523,11 +610,20 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 4; ++i) {
     if (strcmp(target, INNER_SPECS[i].cli_name) == 0) {
       const TeCatalogEntry *ce = te_catalog_for_body(INNER_SPECS[i].body_id, 0);
+      if (!ce) {
+        fprintf(stderr, "ERROR: missing catalog entry for %s\n",
+                INNER_SPECS[i].cli_name);
+        return 1;
+      }
       char out_path[512];
-      if (has_bin_suffix(out_arg))
-        snprintf(out_path, sizeof(out_path), "%s", out_arg);
-      else
-        snprintf(out_path, sizeof(out_path), "%s/%s", out_arg, ce->rel_path);
+      int n = has_bin_suffix(out_arg)
+                  ? snprintf(out_path, sizeof(out_path), "%s", out_arg)
+                  : snprintf(out_path, sizeof(out_path), "%s/%s", out_arg,
+                             ce->rel_path);
+      if (n < 0 || (size_t)n >= sizeof(out_path)) {
+        fprintf(stderr, "ERROR: output path too long\n");
+        return 1;
+      }
       return (build_one_inner(&INNER_SPECS[i], eph_path, out_path) == 0) ? 0 : 1;
     }
   }

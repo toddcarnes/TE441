@@ -88,15 +88,19 @@ typedef ArgPoisHdr   LibrPoissonHeader;
 typedef MoonLibrTerm LibrPoissonTerm;
 
 /* Fit a 1D secular polynomial in normalized time tau via least squares (Chebyshev-orthogonalized). */
-static void fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg, double *out_c) {
+static int fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg, double *out_c) {
+    int m = deg + 1;
+    if (n < 2 || deg < 1 || m > 20 || !tau || !y || !out_c)
+        return -1;
     double s0 = 0.0, s1 = 0.0, s2 = 0.0, y0 = 0.0, y1 = 0.0;
     for (int i = 0; i < n; ++i) {
         double u = tau[i], v = y[i];
         s0 += 1.0; s1 += u; s2 += u * u; y0 += v; y1 += u * v;
     }
     double det = s0 * s2 - s1 * s1;
+    if (fabs(det) < 1e-18 || !isfinite(det))
+        return -1;
     double c0 = (y0 * s2 - y1 * s1) / det, c1 = (s0 * y1 - s1 * y0) / det;
-    int m = deg + 1;
     double ATA[20 * 20] = {0}, ATb[20] = {0}, c_cheb[20] = {0};
     for (int i = 0; i < n; ++i) {
         double u = tau[i], r = y[i] - (c0 + c1 * u), T[20];
@@ -107,7 +111,8 @@ static void fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg,
             for (int b = 0; b <= a; ++b) ATA[a * m + b] += T[a] * T[b];
         }
     }
-    gm_cholesky_factor(m, ATA);
+    if (gm_cholesky_factor(m, ATA) != 0)
+        return -1;
     gm_cholesky_solve(m, ATA, ATb, c_cheb);
 
     double Tp[20] = {0}, Tc[20] = {0}, Tn[20] = {0};
@@ -120,6 +125,7 @@ static void fit_poly_1d_cheb(int n, const double *tau, const double *y, int deg,
         for (int k = 0; k < m; ++k) { out_c[k] += c_cheb[p] * Tn[k]; Tp[k] = Tc[k]; Tc[k] = Tn[k]; }
     }
     out_c[0] += c0; out_c[1] += c1;
+    return 0;
 }
 
 /* Evaluate a secular polynomial in tau and optional analytical derivative d/dt_yr. */
@@ -189,9 +195,6 @@ static int fit_libr_cholesky(int n_samples, int stride,
     for (int i = 0; i < tb->count; ++i) n_cols += 2 * ((int)tb->list[i].deg + 1);
     int n_use = (n_samples + stride - 1) / stride;
     int *starts = (int *)malloc((size_t)(tb->count + 1) * sizeof(int));
-    int cur = poly_deg + 1;
-    for (int f = 0; f < tb->count; ++f) { starts[f] = cur; cur += 2 * ((int)tb->list[f].deg + 1); }
-
     double *ATA = (double *)calloc((size_t)n_cols * n_cols, sizeof(double));
     double *ATb = (double *)calloc(3u * n_cols, sizeof(double));
     double *coeffs = (double *)calloc(3u * n_cols, sizeof(double));
@@ -201,7 +204,13 @@ static int fit_libr_cholesky(int n_samples, int stride,
     double *t_blk   = (double *)malloc(CHUNK * sizeof(double));
     double *u_blk   = (double *)malloc(CHUNK * sizeof(double));
     double *a_blk   = (double *)malloc(5u * CHUNK * sizeof(double));
-    if (!ATA || !ATb || !coeffs || !col_blk || !y_blk || !t_blk || !u_blk || !a_blk) return -1;
+    if (!starts || !ATA || !ATb || !coeffs || !col_blk || !y_blk || !t_blk || !u_blk || !a_blk) {
+        free(starts); free(ATA); free(ATb); free(coeffs);
+        free(col_blk); free(y_blk); free(t_blk); free(u_blk); free(a_blk);
+        return -1;
+    }
+    int cur = poly_deg + 1;
+    for (int f = 0; f < tb->count; ++f) { starts[f] = cur; cur += 2 * ((int)tb->list[f].deg + 1); }
 
     for (int off = 0; off < n_use; off += CHUNK) {
         int m_blk = n_use - off; if (m_blk > CHUNK) m_blk = CHUNK;
@@ -329,8 +338,12 @@ static int hunt_peaks(int n_samples, int stride, const double *t_yr, const doubl
                       const TermBasis *tb_fit, int poly_deg, int n_cols, const double *coeffs,
                       double span_yr, TermBasis *tb_out) {
     int n_use = (n_samples + stride - 1) / stride;
-    double *res[3];
+    double *res[3] = {NULL, NULL, NULL};
     for (int e = 0; e < 3; ++e) res[e] = (double *)malloc((size_t)n_use * sizeof(double));
+    if (!res[0] || !res[1] || !res[2]) {
+        for (int e = 0; e < 3; ++e) free(res[e]);
+        return -1;
+    }
     int ki;
     #pragma omp parallel for schedule(static)
     for (ki = 0; ki < n_use; ++ki) {
@@ -374,13 +387,18 @@ static int hunt_peaks(int n_samples, int stride, const double *t_yr, const doubl
         int half_g = 12000; /* +/- 0.40 cy/yr */
         int n_grid = 2 * half_g + 1;
         double *amps = (double *)calloc((size_t)n_grid, sizeof(double));
+        Peak *pks = (Peak *)malloc((size_t)n_grid * sizeof(Peak));
+        if (!amps || !pks) {
+            free(amps); free(pks);
+            for (int e = 0; e < 3; ++e) free(res[e]);
+            return -1;
+        }
         int gi;
         #pragma omp parallel for schedule(static)
         for (gi = 0; gi < n_grid; ++gi) {
             double f_off = (double)(gi - half_g) * df;
             amps[gi] = eval_band_amp(n_use, 1, stride, t_yr, arg_vals[4], res, 1, f_off);
         }
-        Peak *pks = (Peak *)malloc((size_t)n_grid * sizeof(Peak));
         int np = 0;
         for (gi = 1; gi < n_grid - 1; ++gi) {
             if (amps[gi] >= amps[gi-1] && amps[gi] >= amps[gi+1] && amps[gi] >= 0.08) {
@@ -421,13 +439,18 @@ static int hunt_peaks(int n_samples, int stride, const double *t_yr, const doubl
     {
         int n_grid = 15000; /* k = 3 .. 15002 -> f = 0.0001 .. 0.500 cy/yr */
         double *amps = (double *)calloc((size_t)n_grid, sizeof(double));
+        Peak *pks = (Peak *)malloc((size_t)n_grid * sizeof(Peak));
+        if (!amps || !pks) {
+            free(amps); free(pks);
+            for (int e = 0; e < 3; ++e) free(res[e]);
+            return -1;
+        }
         int gi;
         #pragma omp parallel for schedule(static)
         for (gi = 0; gi < n_grid; ++gi) {
             double f = (double)(gi + 3) * df;
             amps[gi] = eval_band_amp(n_use, 1, stride, t_yr, arg_vals[4], res, 0, f);
         }
-        Peak *pks = (Peak *)malloc((size_t)n_grid * sizeof(Peak));
         int np = 0;
         for (gi = 1; gi < n_grid - 1; ++gi) {
             if (amps[gi] >= amps[gi-1] && amps[gi] >= amps[gi+1] && amps[gi] >= 0.06) {
@@ -470,25 +493,33 @@ int main(int argc, char **argv) {
     const char *out_path  = (argc > 2) ? argv[2] : "data/Poisson/libration_poisson.bin";
     const char *moon_path = (argc > 3) ? argv[3] : "data/Poisson/moon_poisson.bin";
 
+    int exit_code = 1;
+    TeEph eph = {0};
+    TeEph gen = {0};
+    double *ptau = NULL, *pval = NULL;
+    double *t_yr = NULL, *tau = NULL, *coeffs = NULL;
+    double *arg_vals[5] = {NULL, NULL, NULL, NULL, NULL};
+    double *targets[3] = {NULL, NULL, NULL};
+
     /* 1. Read exact DE441 degree-12 (D, l, l', F, W1) polynomials from moon_poisson.bin */
     double arg_poly[N_ARG_POLYS * (ARG_POLY_DEG + 1)];
     int ap_stride = ARG_POLY_DEG + 1;
     {
         FILE *mf = fopen(moon_path, "rb");
-        if (!mf) { perror("open moon_poisson.bin"); return 1; }
+        if (!mf) { perror("open moon_poisson.bin"); goto cleanup; }
         ArgPoisHdr mh;
-        if (fread(&mh, sizeof(mh), 1, mf) != 1 || mh.arg_poly_deg != ARG_POLY_DEG ||
+        if (fread(&mh, sizeof(mh), 1, mf) != 1 || memcmp(mh.magic, "MOONPOIS", 8) != 0 ||
+            mh.arg_poly_deg != ARG_POLY_DEG ||
             fread(arg_poly, sizeof(double), 5u * (size_t)ap_stride, mf) != 5u * (size_t)ap_stride) {
             fprintf(stderr, "Failed to read moon_poisson.bin header/polys\n");
-            fclose(mf); return 1;
+            fclose(mf); goto cleanup;
         }
         fclose(mf);
     }
 
-    TeEph eph = {0};
     if (te_open(eph_path, TE_LOAD_STREAM, &eph) != 0) {
         fprintf(stderr, "ERROR: failed to open %s\n", eph_path);
-        return 1;
+        goto cleanup;
     }
 
     double t_start = eph.info.t_start, t_end = eph.info.t_end, t_mid = 0.5*(t_start + t_end);
@@ -497,29 +528,49 @@ int main(int argc, char **argv) {
     /* 2. Fit smooth degree-12 Chebyshev-orthogonal trend polynomial to unwrapped psi(t) */
     printf("Step 1: Extracting smooth degree-%d trend for unwrapped psi(t)...\n", ARG_POLY_DEG);
     int n_psi = 30000;
-    double *ptau = (double *)malloc((size_t)n_psi * sizeof(double));
-    double *pval = (double *)malloc((size_t)n_psi * sizeof(double));
+    ptau = (double *)malloc((size_t)n_psi * sizeof(double));
+    pval = (double *)malloc((size_t)n_psi * sizeof(double));
+    if (!ptau || !pval) {
+        fprintf(stderr, "ERROR: out of memory in Step 1\n");
+        goto cleanup;
+    }
     for (int i = 0; i < n_psi; ++i) {
         double jed = t_start + ((double)i / (double)(n_psi - 1)) * span;
-        double lv[3]; te_eval_libration(&eph, jed, lv, NULL);
+        double lv[3];
+        if (te_eval_libration(&eph, jed, lv, NULL) != 0) {
+            fprintf(stderr, "ERROR: te_eval_libration failed in Step 1 at JED %.2f\n", jed);
+            goto cleanup;
+        }
         ptau[i] = ((jed - t_mid) / JULIAN_YEAR) / t_half_yr;
         pval[i] = lv[2];
     }
-    fit_poly_1d_cheb(n_psi, ptau, pval, ARG_POLY_DEG, &arg_poly[5 * ap_stride]);
-    free(ptau); free(pval);
+    if (fit_poly_1d_cheb(n_psi, ptau, pval, ARG_POLY_DEG, &arg_poly[5 * ap_stride]) != 0) {
+        fprintf(stderr, "ERROR: fit_poly_1d_cheb failed in Step 1\n");
+        goto cleanup;
+    }
+    free(ptau); ptau = NULL;
+    free(pval); pval = NULL;
 
     /* Measure planetary frequencies for VGI and planetary beats */
-    double f_V = gm_measure_mean_motion(&eph, TE_BODY_VENUS,   1, GM_MU_SUN, 150001);
-    double f_E = gm_measure_mean_motion(&eph, TE_BODY_EMB,     1, GM_MU_SUN, 100001);
-    double f_J = gm_measure_mean_motion(&eph, TE_BODY_JUPITER, 1, GM_MU_SUN,  15001);
+    double f_V = 0.0, f_E = 0.0, f_J = 0.0;
+    if (gm_measure_mean_motion(&eph, TE_BODY_VENUS,   1, GM_MU_SUN, 150001, &f_V) != 0 ||
+        gm_measure_mean_motion(&eph, TE_BODY_EMB,     1, GM_MU_SUN, 100001, &f_E) != 0 ||
+        gm_measure_mean_motion(&eph, TE_BODY_JUPITER, 1, GM_MU_SUN,  15001, &f_J) != 0) {
+        fprintf(stderr, "ERROR: failed measuring planetary mean motions\n");
+        goto cleanup;
+    }
 
     /* 3. Sample N_FIT_SAMPLES alias-free jittered libration states */
     printf("Step 2: Sampling %d alias-free jittered libration states...\n", N_FIT_SAMPLES);
-    double *t_yr = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
-    double *tau  = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
-    double *arg_vals[5], *targets[3];
+    t_yr = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
+    tau  = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
     for (int a = 0; a < 5; ++a) arg_vals[a] = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
     for (int e = 0; e < 3; ++e) targets[e]  = (double *)malloc(N_FIT_SAMPLES * sizeof(double));
+    if (!t_yr || !tau || !arg_vals[0] || !arg_vals[1] || !arg_vals[2] ||
+        !arg_vals[3] || !arg_vals[4] || !targets[0] || !targets[1] || !targets[2]) {
+        fprintf(stderr, "ERROR: out of memory in Step 2\n");
+        goto cleanup;
+    }
     uint64_t rng = 0x517CC1B727220A95ULL;
     for (int i = 0; i < N_FIT_SAMPLES; ++i) {
         rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -531,7 +582,11 @@ int main(int argc, char **argv) {
         for (int a = 0; a < 5; ++a) arg_vals[a][i] = eval_poly(&arg_poly[a * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
         double psi_tr = eval_poly(&arg_poly[5 * ap_stride], ARG_POLY_DEG, tau[i], 1.0/t_half_yr, NULL);
 
-        double lv[3]; te_eval_libration(&eph, jed, lv, NULL);
+        double lv[3];
+        if (te_eval_libration(&eph, jed, lv, NULL) != 0) {
+            fprintf(stderr, "ERROR: te_eval_libration failed in Step 2 at JED %.2f\n", jed);
+            goto cleanup;
+        }
         targets[0][i] = lv[0];
         targets[1][i] = lv[1];
         targets[2][i] = lv[2] - psi_tr;
@@ -630,12 +685,12 @@ int main(int argc, char **argv) {
 
     /* Note: let the two-band nonlinear peak hunter find exact DE441 free libration frequencies! */
 
-    int n_cols = 0; double *coeffs = NULL;
+    int n_cols = 0;
     int est_cols = SEC_POLY_DEG + 1;
     for (int i = 0; i < tb.count; ++i) est_cols += 2 * ((int)tb.list[i].deg + 1);
     printf("Pass 1: %d candidate terms (%d cols, M=%d)...\n", tb.count, est_cols, N_FIT_SAMPLES / 4);
     if (fit_libr_cholesky(N_FIT_SAMPLES, 4, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
-        fprintf(stderr, "Pass 1 failed\n"); return 1;
+        fprintf(stderr, "Pass 1 failed\n"); goto cleanup;
     }
 
     /* Prune Pass 1 */
@@ -657,13 +712,17 @@ int main(int argc, char **argv) {
 
     /* Hunt residual peaks (free librations + slow planetary/secular beats!) */
     int added = hunt_peaks(N_FIT_SAMPLES, 4, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG, n_cols, coeffs, 2.0*t_half_yr, &pruned);
+    if (added < 0) {
+        fprintf(stderr, "ERROR: peak hunter failed\n");
+        goto cleanup;
+    }
     printf("Peak hunter added %d new terms (total %d).\n", added, pruned.count);
     free(coeffs); coeffs = NULL;
     tb = pruned;
 
     printf("Pass 2: %d terms (M=%d)...\n", tb.count, N_FIT_SAMPLES / 2);
     if (fit_libr_cholesky(N_FIT_SAMPLES, 2, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
-        fprintf(stderr, "Pass 2 failed\n"); return 1;
+        fprintf(stderr, "Pass 2 failed\n"); goto cleanup;
     }
 
     /* Final prune after Pass 2 (now that the 23" wobble/libration noise floor is gone!) */
@@ -692,7 +751,7 @@ int main(int argc, char **argv) {
     printf("Pass 3 (final clean refit >= %.3f\"): %d terms (M=%d)...\n",
            PRUNE_THRESH_AS, tb.count, N_FIT_SAMPLES);
     if (fit_libr_cholesky(N_FIT_SAMPLES, 1, t_yr, tau, arg_vals, targets, &tb, SEC_POLY_DEG, &n_cols, &coeffs) != 0) {
-        fprintf(stderr, "Pass 3 failed\n"); return 1;
+        fprintf(stderr, "Pass 3 failed\n"); goto cleanup;
     }
     printf("Pass 3 solved: %d terms -> %d cols\n", tb.count, n_cols);
 
@@ -702,24 +761,30 @@ int main(int argc, char **argv) {
     hdr.n_terms = (uint32_t)tb.count; hdr.n_cols = (uint32_t)n_cols;
     hdr.t_start = t_start; hdr.t_end = t_end; hdr.t_mid = t_mid; hdr.t_half_yr = t_half_yr;
 
-    te_ensure_parent_dirs(out_path);
+    if (te_ensure_parent_dirs(out_path) != 0) {
+        fprintf(stderr, "ERROR: failed creating parent directories for %s\n", out_path);
+        goto cleanup;
+    }
     FILE *out = fopen(out_path, "wb");
-    if (!out) { perror("open out"); return 1; }
-    fwrite(&hdr, sizeof(hdr), 1, out);
-    fwrite(arg_poly, sizeof(double), (size_t)N_ARG_POLYS * (size_t)ap_stride, out);
-    fwrite(tb.list, sizeof(LibrPoissonTerm), (size_t)tb.count, out);
-    fwrite(coeffs, sizeof(double), 3u * (size_t)n_cols, out);
-    fclose(out);
+    if (!out) { perror("open out"); goto cleanup; }
+    int wok = (fwrite(&hdr, sizeof(hdr), 1, out) == 1 &&
+               fwrite(arg_poly, sizeof(double), (size_t)N_ARG_POLYS * (size_t)ap_stride, out) == (size_t)N_ARG_POLYS * (size_t)ap_stride &&
+               fwrite(tb.list, sizeof(LibrPoissonTerm), (size_t)tb.count, out) == (size_t)tb.count &&
+               fwrite(coeffs, sizeof(double), 3u * (size_t)n_cols, out) == 3u * (size_t)n_cols);
+    if (fclose(out) != 0) wok = 0;
+    if (!wok) {
+        fprintf(stderr, "ERROR: write failed for %s\n", out_path);
+        goto cleanup;
+    }
 
     size_t total_b = sizeof(hdr) + (size_t)N_ARG_POLYS*ap_stride*sizeof(double)
                    + (size_t)tb.count*sizeof(LibrPoissonTerm) + 3u*(size_t)n_cols*sizeof(double);
     printf("\nWrote %s (%zu bytes, %.2f KB)\n", out_path, total_b, (double)total_b / 1024.0);
 
     /* Direct 50,000-epoch verification vs DE441.eph via te441 */
-    TeEph gen = {0};
     if (te_open(out_path, TE_LOAD_MEMORY, &gen) != 0) {
         fprintf(stderr, "ERROR: te_open failed on %s\n", out_path);
-        te_close(&eph); return 1;
+        goto cleanup;
     }
     double s0=0, s1=0, s2=0, st2=0, max_e=0, worst_jed=t_start, sr2=0, max_r=0;
     double dec2[10] = {0}; int decn[10] = {0};
@@ -727,18 +792,22 @@ int main(int argc, char **argv) {
         double jed = (i == 0) ? t_start : ((i == VERIFY_EPOCHS - 1) ? t_end :
                      t_start + (((double)i + 0.3719) / (double)VERIFY_EPOCHS) * span);
         double rv[3], rr[3], fv[3], fr[3];
-        te_eval_libration(&eph, jed, rv, rr);
-        te_eval_libration(&gen, jed, fv, fr);
+        if (te_eval_libration(&eph, jed, rv, rr) != 0 ||
+            te_eval_libration(&gen, jed, fv, fr) != 0) {
+            fprintf(stderr, "ERROR: libration verify eval failed at JED %.2f\n", jed);
+            goto cleanup;
+        }
         double e0 = (fv[0]-rv[0])*RAD_TO_ARCSEC, e1 = (fv[1]-rv[1])*RAD_TO_ARCSEC, e2 = (fv[2]-rv[2])*RAD_TO_ARCSEC;
         double e = sqrt(e0*e0 + e1*e1 + e2*e2);
         double dr = sqrt((fr[0]-rr[0])*(fr[0]-rr[0]) + (fr[1]-rr[1])*(fr[1]-rr[1]) + (fr[2]-rr[2])*(fr[2]-rr[2])) * RAD_TO_ARCSEC;
         s0 += e0*e0; s1 += e1*e1; s2 += e2*e2; st2 += e*e; sr2 += dr*dr;
         if (e > max_e) { max_e = e; worst_jed = jed; }
         if (dr > max_r) max_r = dr;
-        int b = (int)((jed - t_start) / span * 10.0); if (b >= 10) b = 9;
+        int b = (int)((jed - t_start) / span * 10.0);
+        if (b < 0) b = 0;
+        if (b >= 10) b = 9;
         dec2[b] += e*e; decn[b]++;
     }
-    te_close(&gen);
     printf("50,000-epoch verification vs DE441.eph (via te441):\n");
     printf("  Combined Euler Error : RMS = %.4f\" | Max = %.4f\" (at JED %.2f)\n",
            sqrt(st2/VERIFY_EPOCHS), max_e, worst_jed);
@@ -747,12 +816,17 @@ int main(int argc, char **argv) {
     printf("  Combined Rate Error  : RMS = %.3e \"/s | Max = %.3e \"/s\n",
            sqrt(sr2/VERIFY_EPOCHS), max_r);
     printf("  RMS by time decile   :");
-    for (int b = 0; b < 10; ++b) printf(" %d:%.2f\"", b, sqrt(dec2[b]/decn[b]));
+    for (int b = 0; b < 10; ++b)
+        printf(" %d:%.2f\"", b, (decn[b] > 0) ? sqrt(dec2[b]/decn[b]) : 0.0);
     printf("\n");
 
+    exit_code = 0;
+cleanup:
+    te_close(&gen);
+    te_close(&eph);
+    free(ptau); free(pval);
     free(t_yr); free(tau); free(coeffs);
     for (int a = 0; a < 5; ++a) free(arg_vals[a]);
     for (int e = 0; e < 3; ++e) free(targets[e]);
-    te_close(&eph);
-    return 0;
+    return exit_code;
 }
