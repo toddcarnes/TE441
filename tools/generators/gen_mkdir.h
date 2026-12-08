@@ -12,8 +12,8 @@
  * copies of the Software, and to permit persons to whom the Software is
  * furnished to do so, subject to the following conditions:
  *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
  *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
@@ -38,33 +38,42 @@
 #include <string.h>
 
 #if defined(_WIN32)
-  #include <direct.h>
-  #define TE_MKDIR(p) _mkdir(p)
+#include <direct.h>
+#define TE_MKDIR(p) _mkdir(p)
 #else
-  #include <sys/stat.h>
-  #include <sys/types.h>
-  #define TE_MKDIR(p) mkdir((p), 0755)
+#include <sys/stat.h>
+#include <sys/types.h>
+#define TE_MKDIR(p) mkdir((p), 0755)
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TE_MAYBE_UNUSED __attribute__((unused))
+#else
+#define TE_MAYBE_UNUSED
 #endif
 
 /*
  * Recursively create all parent directories of `filepath` (equivalent to
  * `mkdir -p $(dirname filepath)`), ignoring existing directories.
  */
-static void te_ensure_parent_dirs(const char *filepath) {
-    if (!filepath) return;
-    char buf[1024];
-    size_t len = strlen(filepath);
-    if (len == 0 || len >= sizeof(buf)) return;
-    memcpy(buf, filepath, len + 1);
-    for (size_t i = 1; i < len; ++i) {
-        if (buf[i] == '/' || buf[i] == '\\') {
-            if (i == 2 && buf[1] == ':') continue; /* Windows drive root C:\ */
-            char saved = buf[i];
-            buf[i] = '\0';
-            (void)TE_MKDIR(buf);
-            buf[i] = saved;
-        }
+static inline TE_MAYBE_UNUSED void te_ensure_parent_dirs(const char *filepath) {
+  if (!filepath)
+    return;
+  char buf[1024];
+  size_t len = strlen(filepath);
+  if (len == 0 || len >= sizeof(buf))
+    return;
+  memcpy(buf, filepath, len + 1);
+  for (size_t i = 1; i < len; ++i) {
+    if (buf[i] == '/' || buf[i] == '\\') {
+      if (i == 2 && buf[1] == ':')
+        continue; /* Windows drive root C:\ */
+      char saved = buf[i];
+      buf[i] = '\0';
+      (void)TE_MKDIR(buf);
+      buf[i] = saved;
     }
+  }
 }
 
 #endif /* TE441_GEN_MKDIR_H */
