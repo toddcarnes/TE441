@@ -14,6 +14,10 @@ Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `
 
 Single-context (`GLOSSARY.md` + `docs/adr/` at the repo root). See `docs/agents/domain.md`.
 
+### Grilling
+
+Always ask grilling questions **one at a time**, waiting for the user's answer before asking the next question.
+
 ## Git workflow
 
 ### Merging branches

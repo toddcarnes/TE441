@@ -12,7 +12,7 @@ All ephemeris files are read by the exact same `te441` C17 API (`te_open()` auto
 | **Astrodynamics, trajectory design, eclipse/occultation timing, precision telescope pointing, or lunar-surface work** | **`TE441c.bin`** (`670.09 MB`) + an SDK bundle below | `< 1.0 km` Max 3D error on all 11 bodies, `< 0.40 mas` Max Earth Nutations, `< 7.69 mas` Max (~6.5 cm) Lunar Librations over 30,000 years — **~4.2× smaller** than `DE441.eph` with `< 15 KB` RAM streaming. |
 | **Single-target / mission-specific app (e.g., only Mars + EMB + Sun, or only Moon + EMB)** | Pick individual **`.bin`** files below + an SDK bundle | Avoid downloading bodies you don't need (e.g., `mars.bin` is only `14.4 MB`, `moon_poisson.bin` is `80.2 KB`). |
 | **Drop C17 source directly into an existing C/C++ project** | **`te441-*-src-sdk.zip`** | Minimal package with just `include/`, `src/`, `examples/demo.c`, `data/TE441p.bin`, and `CMakeLists.txt` — no generators or test clutter. |
-| **Prebuilt static libraries & CLI tool (`te441_demo`, `pack_te441`)** | **`te441-*-windows-x64.zip`**, **`linux-x64.tar.gz`**, or **`macos-arm64.tar.gz`** | Ready-to-link `te441` + `de441_constants` static libraries, headers, `te441_demo` CLI, `TE441p.bin`, and docs. |
+| **Prebuilt static & shared libraries + CLI tools (`te441_demo`, `pack_te441`)** | **`te441-*-windows-x64.zip`**, **`linux-x64.tar.gz`**, or **`macos-arm64.tar.gz`** | Ready-to-link `te441` + `de441_constants` static and shared libraries (`.dll`/`.so`/`.dylib`), headers, `te441_demo` CLI, `TE441p.bin`, and docs. |
 | **Reference auditing / meter-level comparison** | Official JPL **`DE441.eph`** (`~2.79 GB`, not hosted here) | Download `linux_m13000p17000.441` directly from [NASA/JPL SSD](https://ssd.jpl.nasa.gov/ftp/eph/planets/Linux/de441/) — `te441` opens it natively with identical code. |
 
 ---
@@ -20,9 +20,9 @@ All ephemeris files are read by the exact same `te441` C17 API (`te_open()` auto
 ## Release Assets Explained
 
 ### 1. SDK & Distribution Bundles
-- **`te441-*-windows-x64.zip`** — Prebuilt MSVC x64 static libraries (`te441.lib`, `de441_constants.lib`), headers (`include/`), CLI tools (`te441_demo.exe`, `pack_te441.exe`), `data/TE441p.bin`, `data/SHA256SUMS.txt`, and documentation.
-- **`te441-*-linux-x64.tar.gz`** — Same prebuilt SDK bundle for Linux x64 (`libte441.a`, `libde441_constants.a`, `te441_demo`, `pack_te441`).
-- **`te441-*-macos-arm64.tar.gz`** — Same prebuilt SDK bundle for macOS Apple Silicon (`arm64`).
+- **`te441-*-windows-x64.zip`** — Prebuilt MSVC x64 static (`te441.lib`, `de441_constants.lib`) and shared (`te441.dll` + `te441_shared.lib`, `de441_constants.dll` + `de441_constants_shared.lib`) libraries, headers (`include/`), CLI tools (`te441_demo.exe`, `pack_te441.exe`), `data/TE441p.bin`, `data/SHA256SUMS.txt`, and documentation.
+- **`te441-*-linux-x64.tar.gz`** — Same prebuilt SDK bundle for Linux x64 (`libte441.a`, `libte441.so`, `libde441_constants.a`, `libde441_constants.so`, `te441_demo`, `pack_te441`).
+- **`te441-*-macos-arm64.tar.gz`** — Same prebuilt SDK bundle for macOS Apple Silicon (`arm64`, static `.a` and shared `.dylib` libraries).
 - **`te441-*-src-sdk.zip`** — Portable, minimal ISO C17 source distribution (`include/`, `src/`, `examples/demo.c`, `CMakeLists.txt`, `data/TE441p.bin`, docs).
 - **`SDK_SHA256SUMS.txt`** — SHA-256 checksums for the 4 SDK archives above.
 

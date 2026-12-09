@@ -56,6 +56,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DTE441_BUILD_EXAMPLES=ON
           -DTE441_BUILD_TESTS=ON
+          -DTE441_BUILD_SHARED=ON
           -DTE441_BUILD_TOOLS=ON
           -DTE441_BUILD_GENERATORS=OFF
           -DTE441_WARNINGS_AS_ERRORS=ON
@@ -144,7 +145,7 @@ jobs:
           STAGE_NAME="te441-${{ steps.meta.outputs.tag }}-src-sdk"
           mkdir -p verify
           unzip -q "dist/${STAGE_NAME}.zip" -d verify
-          cmake -S "verify/${STAGE_NAME}" -B verify/build -DCMAKE_BUILD_TYPE=Release -DTE441_WARNINGS_AS_ERRORS=ON
+          cmake -S "verify/${STAGE_NAME}" -B verify/build -DCMAKE_BUILD_TYPE=Release -DTE441_BUILD_SHARED=ON -DTE441_WARNINGS_AS_ERRORS=ON
           cmake --build verify/build --config Release
           ./verify/build/te441_demo "verify/${STAGE_NAME}/data/TE441p.bin"
 

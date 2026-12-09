@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(te441 VERSION 1.1.0 LANGUAGES C)
+project(te441 VERSION 1.2.0 LANGUAGES C)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(TE441_IS_TOP_LEVEL ON)
@@ -9,6 +9,7 @@ endif()
 
 option(TE441_BUILD_EXAMPLES     "Build example CLI programs"               ${TE441_IS_TOP_LEVEL})
 option(TE441_BUILD_TESTS        "Build CTest verification suite"           ${TE441_IS_TOP_LEVEL})
+option(TE441_BUILD_SHARED       "Build shared libraries (te441_shared, de441_constants_shared)" OFF)
 option(TE441_BUILD_TOOLS        "Build TE441 bundle packing tool"          OFF)
 option(TE441_BUILD_GENERATORS   "Build DE441 ephemeris generator CLIs"     OFF)
 option(TE441_WARNINGS_AS_ERRORS "Treat compiler warnings as errors"        OFF)
@@ -45,6 +46,7 @@ target_include_directories(te441 PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+set_target_properties(te441 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 te441_apply_warnings(te441)
 if(NOT MSVC)
     target_link_libraries(te441 PUBLIC m)
@@ -60,7 +62,69 @@ target_include_directories(de441_constants PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+set_target_properties(de441_constants PROPERTIES POSITION_INDEPENDENT_CODE ON)
 te441_apply_warnings(de441_constants)
+
+# ---- Optional shared libraries (side-by-side with static targets) ----
+if(TE441_BUILD_SHARED)
+    add_library(te441_shared SHARED
+        src/te441.c
+        src/te441_format.c
+    )
+    add_library(te441::te441_shared ALIAS te441_shared)
+    target_compile_features(te441_shared PUBLIC c_std_17)
+    target_include_directories(te441_shared PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    )
+    target_compile_definitions(te441_shared
+        PRIVATE   TE441_BUILDING_DLL
+        INTERFACE TE441_SHARED
+    )
+    set_target_properties(te441_shared PROPERTIES
+        OUTPUT_NAME te441
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    if(WIN32)
+        set_target_properties(te441_shared PROPERTIES
+            ARCHIVE_OUTPUT_NAME te441_shared
+        )
+    endif()
+    te441_apply_warnings(te441_shared)
+    if(NOT MSVC)
+        target_link_libraries(te441_shared PRIVATE m)
+    endif()
+
+    add_library(de441_constants_shared SHARED
+        src/de441_constants.c
+    )
+    add_library(te441::de441_constants_shared ALIAS de441_constants_shared)
+    target_compile_features(de441_constants_shared PUBLIC c_std_17)
+    target_include_directories(de441_constants_shared PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    )
+    target_compile_definitions(de441_constants_shared
+        PRIVATE   DE441_CONST_BUILDING_DLL
+        INTERFACE DE441_CONST_SHARED
+    )
+    set_target_properties(de441_constants_shared PROPERTIES
+        OUTPUT_NAME de441_constants
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    if(WIN32)
+        set_target_properties(de441_constants_shared PROPERTIES
+            ARCHIVE_OUTPUT_NAME de441_constants_shared
+        )
+    endif()
+    te441_apply_warnings(de441_constants_shared)
+endif()
 
 # ---- Example CLI ----
 if(TE441_BUILD_EXAMPLES)
@@ -79,6 +143,25 @@ if(TE441_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_te441.c"
     target_link_libraries(test_te441 PRIVATE te441 de441_constants)
     te441_apply_warnings(test_te441)
     add_test(NAME te441_suite COMMAND test_te441 "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    if(TE441_BUILD_SHARED AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_te441_shared.c")
+        add_executable(test_te441_shared tests/test_te441_shared.c)
+        target_compile_features(test_te441_shared PRIVATE c_std_17)
+        target_link_libraries(test_te441_shared PRIVATE te441::te441_shared te441::de441_constants_shared)
+        if(NOT MSVC)
+            target_link_libraries(test_te441_shared PRIVATE m)
+        endif()
+        te441_apply_warnings(test_te441_shared)
+        if(WIN32)
+            add_custom_command(TARGET test_te441_shared POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:te441_shared>
+                    $<TARGET_FILE:de441_constants_shared>
+                    $<TARGET_FILE_DIR:test_te441_shared>
+            )
+        endif()
+        add_test(NAME te441_shared_suite COMMAND test_te441_shared "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
 endif()
 
 # ---- Shared generator libraries (used by CLI generators & CTest) ----
@@ -163,7 +246,12 @@ endif()
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-install(TARGETS te441 de441_constants
+set(TE441_INSTALL_TARGETS te441 de441_constants)
+if(TE441_BUILD_SHARED)
+    list(APPEND TE441_INSTALL_TARGETS te441_shared de441_constants_shared)
+endif()
+
+install(TARGETS ${TE441_INSTALL_TARGETS}
     EXPORT te441Targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}

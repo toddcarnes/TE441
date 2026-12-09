@@ -38,6 +38,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef DE441_CONST_API
+#  if defined(_WIN32) || defined(__CYGWIN__)
+#    if defined(DE441_CONST_BUILDING_DLL)
+#      define DE441_CONST_API __declspec(dllexport)
+#    elif defined(DE441_CONST_SHARED)
+#      define DE441_CONST_API __declspec(dllimport)
+#    else
+#      define DE441_CONST_API
+#    endif
+#  elif defined(__GNUC__) && __GNUC__ >= 4
+#    if defined(DE441_CONST_BUILDING_DLL)
+#      define DE441_CONST_API __attribute__((visibility("default")))
+#    else
+#      define DE441_CONST_API
+#    endif
+#  else
+#    define DE441_CONST_API
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -80,14 +100,14 @@ typedef struct {
 } De441Constant;
 
 /* Total number of constants exported (645 for DE441). */
-size_t de441_const_count(void);
+DE441_CONST_API size_t de441_const_count(void);
 
 /* Return pointer to constant entry at index [0, de441_const_count()-1], or NULL. */
-const De441Constant *de441_const_at(size_t index);
+DE441_CONST_API const De441Constant *de441_const_at(size_t index);
 
 /* Look up a constant by trimmed case-sensitive DE441 name (e.g. "EMRAT", "GMS", "MA0001").
  * Writes the value to *out_value (if non-NULL) and returns 0 on success, or -1 if not found. */
-int de441_const_find(const char *name, double *out_value);
+DE441_CONST_API int de441_const_find(const char *name, double *out_value);
 
 #ifdef __cplusplus
 }
