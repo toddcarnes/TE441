@@ -95,6 +95,12 @@ To keep the Git repository lightweight and avoid GitHub's 100 MB file-size limit
     cmake --build build --config Release
     ctest --test-dir build -C Release --output-on-failure
 
+To also build shared libraries (`te441.dll` / `libte441.so` / `libte441.dylib` and `de441_constants` via CMake targets `te441::te441_shared` and `te441::de441_constants_shared`) alongside the default `-fPIC` static libraries:
+
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DTE441_BUILD_SHARED=ON
+    cmake --build build --config Release
+    ctest --test-dir build -C Release --output-on-failure
+
 Run the included CLI demo (inspect `data/TE441p.bin`, or compare any two files at any JED):
 
     # Windows (MSVC)

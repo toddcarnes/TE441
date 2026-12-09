@@ -51,6 +51,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef TE441_API
+#  if defined(_WIN32) || defined(__CYGWIN__)
+#    if defined(TE441_BUILDING_DLL)
+#      define TE441_API __declspec(dllexport)
+#    elif defined(TE441_SHARED)
+#      define TE441_API __declspec(dllimport)
+#    else
+#      define TE441_API
+#    endif
+#  elif defined(__GNUC__) && __GNUC__ >= 4
+#    if defined(TE441_BUILDING_DLL)
+#      define TE441_API __attribute__((visibility("default")))
+#    else
+#      define TE441_API
+#    endif
+#  else
+#    define TE441_API
+#  endif
+#endif
+
 #define TE441_DE441_AU_KM  149597870.7
 #define TE441_DE441_EMRAT  81.3005682214972154
 
@@ -159,7 +179,7 @@ typedef struct {
  *   TE_ERR_NOMEM   (-3) : memory allocation failure
  *   TE_ERR_IO      (-4) : truncated or unreadable file payload
  */
-int te_open(const char *path, TeLoadMode mode, TeEph *eph);
+TE441_API int te_open(const char *path, TeLoadMode mode, TeEph *eph);
 
 /*
  * Open an ephemeris directly from a caller-owned memory buffer containing any
@@ -174,20 +194,20 @@ int te_open(const char *path, TeLoadMode mode, TeEph *eph);
  *     te_open_memory() returns.
  * Returns TE_OK (0) on success, or the same negative TeStatus codes as te_open().
  */
-int te_open_memory(const void *buf, size_t size, TeLoadMode mode, TeEph *eph);
+TE441_API int te_open_memory(const void *buf, size_t size, TeLoadMode mode, TeEph *eph);
 
 /*
  * Close an open ephemeris handle and release all resources.
  * Safe to call on a zero-initialized or already-closed struct.
  */
-void te_close(TeEph *eph);
+TE441_API void te_close(TeEph *eph);
 
 /*
  * Return non-zero if the open ephemeris can evaluate the requested body_id
  * (including derived TE_BODY_EARTH_SSB / TE_BODY_MOON_SSB when EMB & Moon
  * are both mounted, and TE_BODY_SSB).
  */
-int te_has_body(const TeEph *eph, TeBodyId body_id);
+TE441_API int te_has_body(const TeEph *eph, TeBodyId body_id);
 
 /*
  * Evaluate a celestial body's position (km) and optional velocity (km/s) at
@@ -198,8 +218,8 @@ int te_has_body(const TeEph *eph, TeBodyId body_id);
  * Returns TE_OK (0) on success, TE_ERR_INVALID (-1) if invalid/out-of-range/
  * unmounted body, or TE_ERR_IO (-4) on streaming I/O error.
  */
-int te_eval_body(TeEph *eph, TeBodyId body_id, double jed,
-                 double pos_km[3], double vel_kms[3]);
+TE441_API int te_eval_body(TeEph *eph, TeBodyId body_id, double jed,
+                           double pos_km[3], double vel_kms[3]);
 
 /*
  * Evaluate the relative state (target - center) in ICRF J2000.0 (km, km/s).
@@ -210,8 +230,8 @@ int te_eval_body(TeEph *eph, TeBodyId body_id, double jed,
  * Returns TE_OK (0) on success, TE_ERR_INVALID (-1) if invalid/out-of-range/
  * unmounted body, or TE_ERR_IO (-4) on streaming I/O error.
  */
-int te_eval_relative(TeEph *eph, TeBodyId target, TeBodyId center, double jed,
-                     double pos_km[3], double vel_kms[3]);
+TE441_API int te_eval_relative(TeEph *eph, TeBodyId target, TeBodyId center, double jed,
+                               double pos_km[3], double vel_kms[3]);
 
 /*
  * Evaluate Earth Nutations { dpsi, deps } (rad) and optional rates (rad/s).
@@ -219,8 +239,8 @@ int te_eval_relative(TeEph *eph, TeBodyId target, TeBodyId center, double jed,
  * Returns TE_OK (0) on success, TE_ERR_INVALID (-1) if invalid/out-of-range/
  * unmounted, or TE_ERR_IO (-4) on streaming I/O error.
  */
-int te_eval_nutation(TeEph *eph, double jed,
-                     double nut_rad[2], double rate_rads[2]);
+TE441_API int te_eval_nutation(TeEph *eph, double jed,
+                               double nut_rad[2], double rate_rads[2]);
 
 /*
  * Evaluate Lunar Physical Libration 3-1-3 Euler angles { phi, theta, psi } (rad)
@@ -228,8 +248,8 @@ int te_eval_nutation(TeEph *eph, double jed,
  * Returns TE_OK (0) on success, TE_ERR_INVALID (-1) if invalid/out-of-range/
  * unmounted, or TE_ERR_IO (-4) on streaming I/O error.
  */
-int te_eval_libration(TeEph *eph, double jed,
-                      double euler_rad[3], double rate_rads[3]);
+TE441_API int te_eval_libration(TeEph *eph, double jed,
+                                double euler_rad[3], double rate_rads[3]);
 
 /*
  * Access embedded/header DE441 physical constants (645 constants for TE441c.bin,
@@ -238,21 +258,21 @@ int te_eval_libration(TeEph *eph, double jed,
  *   - te_const_at() returns a pointer to the entry, or NULL if out of bounds.
  *   - te_const_find() returns TE_OK (0) if found, or TE_ERR_INVALID (-1) if not.
  */
-size_t te_const_count(const TeEph *eph);
-const TeConstEntry *te_const_at(const TeEph *eph, size_t index);
-int te_const_find(const TeEph *eph, const char *name, double *out_value);
+TE441_API size_t te_const_count(const TeEph *eph);
+TE441_API const TeConstEntry *te_const_at(const TeEph *eph, size_t index);
+TE441_API int te_const_find(const TeEph *eph, const char *name, double *out_value);
 
 /*
  * Optional ID converters from JPL PLEPH (1..15) and NAIF/SPICE IDs to TeBodyId.
  * Return a non-negative TeBodyId on success, or -1 if unmapped.
  */
-int te_body_from_pleph(int pleph_id);
-int te_body_from_naif(int naif_id);
+TE441_API int te_body_from_pleph(int pleph_id);
+TE441_API int te_body_from_naif(int naif_id);
 
 /* Human-readable names for diagnostics */
-const char *te_body_name(TeBodyId body_id);
-const char *te_file_kind_name(TeFileKind kind);
-const char *te_status_name(int status);
+TE441_API const char *te_body_name(TeBodyId body_id);
+TE441_API const char *te_file_kind_name(TeFileKind kind);
+TE441_API const char *te_status_name(int status);
 
 #ifdef __cplusplus
 }

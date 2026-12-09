@@ -4,6 +4,17 @@ All notable changes to TE441 are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-08
+
+### Added
+- **Opt-In Shared Libraries (`TE441_BUILD_SHARED`):** Added side-by-side shared library targets `te441_shared` (`te441::te441_shared`) and `de441_constants_shared` (`te441::de441_constants_shared`) with `OUTPUT_NAME` `te441` / `de441_constants` (`te441.dll`, `libte441.so`, `libte441.dylib`), ABI versioning (`VERSION 1.2.0`, `SOVERSION 1`), hidden internal symbol visibility (`C_VISIBILITY_PRESET hidden`), and non-colliding Windows import libraries (`te441_shared.lib`, `de441_constants_shared.lib`).
+- **Standalone Export Macros (`TE441_API`, `DE441_CONST_API`):** Added self-contained inline symbol export macros to `include/te441.h` and `include/de441_constants.h` (empty for static builds, `__declspec(dllexport)`/`__declspec(dllimport)` for Windows DLLs, and `visibility("default")` for GCC/Clang shared libraries).
+- **Shared ABI Verification Suite (`tests/test_te441_shared.c`):** Added CTest `te441_shared_suite` linked strictly against `te441::te441_shared` and `te441::de441_constants_shared` exercising all 19 public API symbols, enabled across all CI matrix legs and Release SDK builds.
+
+### Changed
+- **Position-Independent Static Libraries (`-fPIC`):** Enabled `POSITION_INDEPENDENT_CODE ON` on static `te441` and `de441_constants` so downstream shared libraries can link them statically on Linux/Unix.
+- **Release SDK Bundles:** Prebuilt platform SDK archives (`linux-x64`, `macos-arm64`, `windows-x64`) now ship both static and shared libraries alongside their exported CMake targets.
+
 ## [1.1.0] - 2026-12-07
 
 ### Added
