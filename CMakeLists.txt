@@ -383,6 +383,7 @@ install(FILES
     DESTINATION .
 )
 install(FILES
+    docs/API.md
     docs/FORMAT.md
     docs/BENCHMARKS.md
     DESTINATION docs
