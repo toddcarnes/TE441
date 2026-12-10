@@ -135,7 +135,7 @@ jobs:
           cp src/te441.c src/te441_format.h src/te441_format.c src/de441_constants.c src/te441_astro_*.c "${ROOT}/src/"
           cp examples/demo.c "${ROOT}/examples/"
           cp data/TE441p.bin data/SHA256SUMS.txt "${ROOT}/data/"
-          cp docs/FORMAT.md docs/BENCHMARKS.md "${ROOT}/docs/"
+          cp docs/API.md docs/FORMAT.md docs/BENCHMARKS.md "${ROOT}/docs/"
           cp CMakeLists.txt README.md LICENSE "${ROOT}/"
           (cd stage && zip -r "../dist/${STAGE_NAME}.zip" "${STAGE_NAME}")
 
