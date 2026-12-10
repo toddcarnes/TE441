@@ -663,6 +663,13 @@ int main(int argc, char **argv)
 
     te_close(&eph);
 
+    /* When TE441c.bin is present locally, verify tight sub-arcsecond Horizons agreement */
+    snprintf(path, sizeof(path), "%s/data/TE441c.bin", repo_dir);
+    if (te_open(path, TE_LOAD_STREAM, &de441) == TE_OK) {
+        test_jpl_horizons_reference(&de441, "TE441c.bin", 1);
+        te_close(&de441);
+    }
+
     /* When official DE441.eph is present locally, verify tight sub-arcsecond Horizons agreement */
     snprintf(path, sizeof(path), "%s/DE441.eph", repo_dir);
     if (te_open(path, TE_LOAD_STREAM, &de441) == TE_OK) {
