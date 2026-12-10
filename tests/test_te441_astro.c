@@ -499,11 +499,153 @@ static void test_keplerian_elements(TeEph *eph)
     }
 }
 
+/* =========================================================================
+ * 5. Official NASA/JPL Horizons Independent Reference Verification
+ * =========================================================================
+ * Reference values queried directly from NASA/JPL Horizons REST API
+ * (https://ssd.jpl.nasa.gov/api/horizons.api), observer center 500@399
+ * (geocentric), TIME_TYPE='TT', QUANTITIES='1,2,21,23,24,31':
+ *   - R.A./DEC (ICRF)  -> TE_ASTRO_FRAME_ICRF
+ *   - R.A./DEC (a-app) -> TE_ASTRO_FRAME_TRUE_EQU
+ *   - ObsEcLon/Lat     -> TE_ASTRO_FRAME_TRUE_ECL
+ *   - 1-way_down_LT    -> lt_sec (minutes * 60)
+ *   - S-O-T, S-T-O     -> te_astro_phase_geometry (elongation, phase)
+ */
+
+typedef struct {
+    const char *label;
+    TeBodyId    body;
+    double      jd_tt;
+    double      icrf_ra_deg;
+    double      icrf_dec_deg;
+    double      app_ra_deg;
+    double      app_dec_deg;
+    double      lt_min;
+    double      sot_deg;      /* Solar elongation (0 for Sun) */
+    double      sto_deg;      /* Phase angle (0 for Sun) */
+    double      ecl_lon_deg;
+    double      ecl_lat_deg;
+} HorizonsRef;
+
+static double wrap_deg_diff(double a_deg, double b_deg)
+{
+    double d = a_deg - b_deg;
+    while (d > 180.0)  { d -= 360.0; }
+    while (d < -180.0) { d += 360.0; }
+    return d;
+}
+
+static void test_jpl_horizons_reference(TeEph *eph, const char *eph_label, int is_de441)
+{
+    static const HorizonsRef k_refs[] = {
+        /* Sun (10) — 3000 BC, 1600, 2000, 2025, 2200 */
+        { "Sun 3000BC", TE_BODY_SUN,  625673.5, 329.05450, -13.03088, 256.43090, -23.42587,  8.23689414,   0.0000,   0.0000, 257.5680729, -0.0002575 },
+        { "Sun 1600",   TE_BODY_SUN, 2305447.5, 286.89793, -22.57993, 280.86555, -23.11581,  8.17664441,   0.0000,   0.0000, 279.9838431,  0.0000238 },
+        { "Sun 2000",   TE_BODY_SUN, 2451545.0, 281.28816, -23.03331, 281.27755, -23.03249,  8.17808654,   0.0000,   0.0000, 280.3681519,  0.0002381 },
+        { "Sun 2025",   TE_BODY_SUN, 2460676.5, 281.38700, -23.02343, 281.75921, -22.99827,  8.17829889,   0.0000,   0.0000, 280.8127836, -0.0001656 },
+        { "Sun 2200",   TE_BODY_SUN, 2524593.5, 278.20024, -23.19993, 281.22918, -23.01013,  8.17892860,   0.0000,   0.0000, 280.3254951, -0.0002162 },
+        /* Moon (301) — 1600, 2000, 2025, 2200 */
+        { "Moon 1600",  TE_BODY_MOON_SSB, 2305447.5, 112.24352,  23.34681, 106.21096,  24.08041,  0.02129891, 175.0079,   4.9794, 104.7710513,  1.4171802 },
+        { "Moon 2000",  TE_BODY_MOON_SSB, 2451545.0, 222.45031, -10.90064, 222.44359, -10.89791,  0.02237184,  57.2043, 122.6637, 223.3148557,  5.1708744 },
+        { "Moon 2025",  TE_BODY_MOON_SSB, 2460676.5, 296.29344, -25.92161, 296.66864, -25.86276,  0.02122286,  13.8647, 166.0997, 293.9028307, -4.6102594 },
+        { "Moon 2200",  TE_BODY_MOON_SSB, 2524593.5,  93.89691,  19.07050,  96.85210,  18.96369,  0.02247898, 174.2499,   5.7342,  96.4968722, -4.2931389 },
+        /* Mars (4) — 3000 BC, 1600, 2000, 2025, 2200 */
+        { "Mars 3000BC",TE_BODY_MARS,  625673.5,  30.80644,  12.45266, 326.44995, -14.21683, 13.96872381,  66.3231,  35.2809, 323.8907339, -0.3562701 },
+        { "Mars 1600",  TE_BODY_MARS, 2305447.5, 146.71874,  17.45618, 141.17330,  19.25526,  6.20927001, 142.3342,  21.5063, 137.4846682,  3.8128507 },
+        { "Mars 2000",  TE_BODY_MARS, 2451545.0, 330.52405, -13.18071, 330.51625, -13.18269, 15.38335137,  47.6037,  31.4633, 327.9627159, -1.0677844 },
+        { "Mars 2025",  TE_BODY_MARS, 2460676.5, 124.74954,  23.62429, 125.12601,  23.54514,  5.46179404, 158.5510,  12.8876, 121.9181720,  3.9145941 },
+        { "Mars 2200",  TE_BODY_MARS, 2524593.5, 153.80215,  14.50699, 156.48853,  13.49364,  7.01057114, 126.9597,  28.7210, 153.2879626,  3.4397087 },
+        /* Jupiter barycenter (5) — 3000 BC, 1600, 2000, 2025, 2200 */
+        { "Jup 3000BC", TE_BODY_JUPITER,  625673.5, 245.78657, -20.76396, 179.04476,   1.94027, 45.12002096,  79.2337,  10.5198, 178.3375804,  1.3833587 },
+        { "Jup 1600",   TE_BODY_JUPITER, 2305447.5, 149.04863,  13.60530, 143.61773,  15.45755, 37.94762259, 139.0734,   6.9266, 140.9014503,  0.9472505 },
+        { "Jup 2000",   TE_BODY_JUPITER, 2451545.0,  23.86981,   8.59589,  23.86781,   8.59425, 38.43304574, 104.8812,  11.0305,  25.2530433, -1.2621906 },
+        { "Jup 2025",   TE_BODY_JUPITER, 2460676.5,  71.50402,  21.74081,  71.88232,  21.78739, 34.85335257, 152.3967,   5.1375,  73.2155326, -0.6015698 },
+        { "Jup 2200",   TE_BODY_JUPITER, 2524593.5, 333.94188, -11.86921, 336.59879, -10.85767, 45.74794034,  54.0319,   9.1843, 334.3507841, -1.0247038 },
+        /* Saturn barycenter (6) — 1600, 2000, 2025, 2200 */
+        { "Sat 1600",   TE_BODY_SATURN, 2305447.5, 211.59283, -10.23475, 206.29982,  -8.28648, 83.21994226,  72.6150,   5.5179, 207.3851833,  2.4414696 },
+        { "Sat 2000",   TE_BODY_SATURN, 2451545.0,  38.76603,  12.61628,  38.76542,  12.61477, 71.96302419, 119.9974,   5.3163,  40.3956640, -2.4448600 },
+        { "Sat 2025",   TE_BODY_SATURN, 2460676.5, 346.19337,  -8.05033, 346.51633,  -7.91678, 83.37801514,  63.7281,   5.2540, 344.5239971, -1.9775648 },
+        { "Sat 2200",   TE_BODY_SATURN, 2524593.5, 328.01263, -14.40896, 330.71609, -13.45068, 86.95920340,  47.7428,   4.2520, 328.0527913, -1.4006567 }
+    };
+
+    size_t i;
+    double max_icrf_as = 0.0, max_app_modern_as = 0.0, max_ecl_modern_as = 0.0;
+
+    printf("Testing against 23 official NASA/JPL Horizons rows (%s)...\n", eph_label);
+
+    for (i = 0; i < sizeof(k_refs) / sizeof(k_refs[0]); ++i) {
+        const HorizonsRef *ref = &k_refs[i];
+        double jed_tdb = te_astro_tt_to_tdb(ref->jd_tt);
+        TeAstroPlace p_icrf, p_app, p_ecl;
+        int is_deep = (ref->jd_tt < 1000000.0); /* 3000 BC: IAU76/2000 vs Vondrak 2011 */
+        /*
+         * Horizons prints RA/Dec to 0.00001 deg (~0.036").
+         * For DE441.eph: ICRF matches within ~0.15", modern apparent/ecliptic
+         * within ~1.0" (small IAU 1980 vs IAU 2000A nutation difference).
+         * For TE441p.bin: analytical Poisson series adds < 4" max.
+         * At 3000 BC, Horizons's polynomial precession vs Vondrak 2011 differs
+         * by ~10"-60" while ICRF astrometric positions remain exact!
+         */
+        double icrf_tol_as = is_de441 ? 0.5 : 8.0;
+        double app_tol_as  = is_deep ? 120.0 : (is_de441 ? 2.0 : 8.0);
+        double lt_tol_sec  = is_de441 ? 0.02 : 0.5;
+        double dra_as, ddec_as, err_as;
+
+        CHECK(te_astro_geocentric_place(eph, ref->body, jed_tdb, TE_ASTRO_FRAME_ICRF, &p_icrf) == TE_OK, ref->label);
+        CHECK(te_astro_geocentric_place(eph, ref->body, jed_tdb, TE_ASTRO_FRAME_TRUE_EQU, &p_app) == TE_OK, ref->label);
+        CHECK(te_astro_geocentric_place(eph, ref->body, jed_tdb, TE_ASTRO_FRAME_TRUE_ECL, &p_ecl) == TE_OK, ref->label);
+
+        /* 1. Astrometric ICRF RA & Dec */
+        dra_as  = fabs(wrap_deg_diff(p_icrf.lon_rad * TE_ASTRO_RAD2DEG, ref->icrf_ra_deg)) * 3600.0 * cos(ref->icrf_dec_deg * TE_ASTRO_DEG2RAD);
+        ddec_as = fabs(p_icrf.lat_rad * TE_ASTRO_RAD2DEG - ref->icrf_dec_deg) * 3600.0;
+        err_as  = sqrt(dra_as * dra_as + ddec_as * ddec_as);
+        if (err_as > max_icrf_as) { max_icrf_as = err_as; }
+        CHECK_NEAR(err_as, 0.0, icrf_tol_as, ref->label);
+
+        /* 2. Apparent True Equator & Equinox of Date RA & Dec */
+        dra_as  = fabs(wrap_deg_diff(p_app.lon_rad * TE_ASTRO_RAD2DEG, ref->app_ra_deg)) * 3600.0 * cos(ref->app_dec_deg * TE_ASTRO_DEG2RAD);
+        ddec_as = fabs(p_app.lat_rad * TE_ASTRO_RAD2DEG - ref->app_dec_deg) * 3600.0;
+        err_as  = sqrt(dra_as * dra_as + ddec_as * ddec_as);
+        if (!is_deep && err_as > max_app_modern_as) { max_app_modern_as = err_as; }
+        CHECK_NEAR(err_as, 0.0, app_tol_as, ref->label);
+
+        /* 3. Apparent True Ecliptic & Equinox of Date Lon & Lat */
+        dra_as  = fabs(wrap_deg_diff(p_ecl.lon_rad * TE_ASTRO_RAD2DEG, ref->ecl_lon_deg)) * 3600.0 * cos(ref->ecl_lat_deg * TE_ASTRO_DEG2RAD);
+        ddec_as = fabs(p_ecl.lat_rad * TE_ASTRO_RAD2DEG - ref->ecl_lat_deg) * 3600.0;
+        err_as  = sqrt(dra_as * dra_as + ddec_as * ddec_as);
+        if (!is_deep && err_as > max_ecl_modern_as) { max_ecl_modern_as = err_as; }
+        CHECK_NEAR(err_as, 0.0, app_tol_as, ref->label);
+
+        /* 4. One-way light-time */
+        CHECK_NEAR(p_icrf.lt_sec, ref->lt_min * 60.0, lt_tol_sec, ref->label);
+
+        /* 5. Phase angle (S-T-O) & solar elongation (S-O-T) for non-Sun targets */
+        if (ref->body != TE_BODY_SUN) {
+            double pos_lt[3], r_earth[3], r_sun[3], r_targ_sun[3];
+            double lt_s;
+            TeAstroPhase ph;
+            CHECK(te_astro_light_time(eph, ref->body, TE_BODY_EARTH_SSB, jed_tdb, pos_lt, &lt_s) == TE_OK, ref->label);
+            CHECK(te_eval_body(eph, TE_BODY_EARTH_SSB, jed_tdb, r_earth, NULL) == TE_OK, ref->label);
+            CHECK(te_eval_body(eph, TE_BODY_SUN, jed_tdb, r_sun, NULL) == TE_OK, ref->label);
+            /* Target-from-Sun at emission time = (Earth - Sun) + (Target(t-lt) - Earth(t)) */
+            r_targ_sun[0] = (r_earth[0] - r_sun[0]) + pos_lt[0];
+            r_targ_sun[1] = (r_earth[1] - r_sun[1]) + pos_lt[1];
+            r_targ_sun[2] = (r_earth[2] - r_sun[2]) + pos_lt[2];
+            CHECK(te_astro_phase_geometry(pos_lt, r_targ_sun, &ph) == TE_OK, ref->label);
+            CHECK_NEAR(ph.elongation_rad * TE_ASTRO_RAD2DEG, ref->sot_deg, 0.02, ref->label);
+            CHECK_NEAR(ph.phase_rad * TE_ASTRO_RAD2DEG, ref->sto_deg, 0.02, ref->label);
+        }
+    }
+
+    printf("  [%s] Max Horizons residuals (1600-2200): ICRF=%.3f\", AppEqu=%.3f\", TrueEcl=%.3f\"\n",
+           eph_label, max_icrf_as, max_app_modern_as, max_ecl_modern_as);
+}
+
 int main(int argc, char **argv)
 {
     const char *repo_dir = (argc > 1) ? argv[1] : ".";
     char path[1024];
-    TeEph eph;
+    TeEph eph, de441;
     int rc;
 
     snprintf(path, sizeof(path), "%s/data/TE441p.bin", repo_dir);
@@ -517,8 +659,16 @@ int main(int argc, char **argv)
     test_frames_and_precession(&eph);
     test_place_and_geometry(&eph);
     test_keplerian_elements(&eph);
+    test_jpl_horizons_reference(&eph, "TE441p.bin", 0);
 
     te_close(&eph);
+
+    /* When official DE441.eph is present locally, verify tight sub-arcsecond Horizons agreement */
+    snprintf(path, sizeof(path), "%s/DE441.eph", repo_dir);
+    if (te_open(path, TE_LOAD_STREAM, &de441) == TE_OK) {
+        test_jpl_horizons_reference(&de441, "DE441.eph", 1);
+        te_close(&de441);
+    }
 
     if (g_failures > 0) {
         fprintf(stderr, "\nte441_astro test suite FAILED with %d failure(s).\n", g_failures);
