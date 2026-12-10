@@ -33,6 +33,8 @@ All variants share the exact same C17 API (`te441.h`), so you can prototype with
   - *Best for:* Single-target or mission-specific tools where bundling the entire solar system is unnecessary—for example, a Mars transfer simulator needing only `mars.bin` (`14.4 MB`) + `emb.bin` (`20.6 MB`) + `sun.bin` (`18.6 MB`), or a lunar calendar/almanac needing only `moon_poisson.bin` (`80.2 KB`) + `emb_poisson.bin` (`69.0 KB`).
 - **`de441_constants` — Compiled Constants Library (no data file required):**
   - *Best for:* Numerical N-body integrators and physics code that only need JPL DE441's 645 exact dynamical constants (`AU`, `EMRAT`, `CLIGHT`, `GMS`, `GM1..GM9`, gravity harmonics, 343 asteroid masses) with zero runtime file I/O.
+- **`te441_astro` — Optional Pure-C17 Astronomical Companion (`include/te441_astro.h`, CMake target `te441::te441_astro`):**
+  - *Best for:* Callers who want zero-dependency, 30,000-year-valid time conversions (Gregorian/Julian/Historical calendar ↔ JD/MJD including negative JDs, `TAI ↔ TT`, analytical `TT ↔ TDB`), **Vondrák et al. (2011/2012)** long-term precession (`±200,000 yr`), nutation & DE441 Lunar PA/ME/selenographic frames, iterative light-time & geocentric astrometric/apparent RA/Dec, phase/elongation geometry, and osculating Keplerian elements without pulling in external libraries. *(UTC leap seconds, UT1/ΔT, and topocentric Alt/Az are deliberately left to ERFA or NOVAS.)*
 - **Official JPL `DE441.eph` (`~2.79 GB`, downloaded from NASA/JPL SSD):**
   - *Best for:* Reference auditing, side-by-side verification of `TE441c`/`TE441p`, or meter-level work where even sub-kilometer Chebyshev differences matter.
 
@@ -209,12 +211,14 @@ Key gotchas to keep in mind:
     ├── CONTRIBUTING.md            # Contribution & verification guidelines
     ├── include/
     │   ├── te441.h                # Universal ephemeris reader public header
-    │   └── de441_constants.h      # Compiled 645-constant header (zero-file option)
+    │   ├── de441_constants.h      # Compiled 645-constant header (zero-file option)
+    │   └── te441_astro.h          # Optional 30,000-yr astro math companion header
     ├── src/
     │   ├── te441.c                # Universal reader implementation
     │   ├── te441_format.h         # Internal wire format, catalog & packer interface
     │   ├── te441_format.c         # Single-source catalog & bundle packer
-    │   └── de441_constants.c      # Compiled 645-constant table
+    │   ├── de441_constants.c      # Compiled 645-constant table
+    │   └── te441_astro_*.c        # Optional astro companion (time, frames, place, orbit)
     ├── examples/demo.c            # CLI inspector and file-vs-file comparison tool
     ├── tests/
     │   ├── test_te441.c           # Portable CTest verification suite

@@ -71,7 +71,7 @@ static int is_trajectory_body(TeBodyId id)
 static double get_clight_kms(const TeEph *eph)
 {
     double clight = DE441_CONST_CLIGHT;
-    if (eph && te_const_get(eph, "CLIGHT", &clight) == TE_OK &&
+    if (eph && te_const_find(eph, "CLIGHT", &clight) == TE_OK &&
         isfinite(clight) && clight > 0.0) {
         return clight;
     }
@@ -82,7 +82,7 @@ static double get_gms_km3s2(const TeEph *eph)
 {
     double gms_au3d2 = DE441_CONST_GMS;
     double au_km = (eph && eph->info.au_km > 0.0) ? eph->info.au_km : TE441_DE441_AU_KM;
-    if (eph && te_const_get(eph, "GMS", &gms_au3d2) != TE_OK) {
+    if (eph && te_const_find(eph, "GMS", &gms_au3d2) != TE_OK) {
         gms_au3d2 = DE441_CONST_GMS;
     }
     return te_astro_gm_from_au3day2(gms_au3d2, au_km);
