@@ -44,3 +44,18 @@ All benchmarks below were measured directly against NASA/JPL **`DE441.eph`** (`J
 
 - **Constants:** All **645** DE441 dynamical constants (`AU`, `EMRAT`, `CLIGHT`, `GMS`, `GM1..GM9`, Earth/Moon gravity harmonics, and 343 perturbing asteroid masses `MA####`) match `DE441.eph` Record 1 **bit-for-bit (`0` ULP)** in `TE441c.bin`, `TE441p.bin`, and `de441_constants`.
 - **Standalone vs. Bundle Parity:** All 26 standalone `.bin` files produce **bit-for-bit identical (`0` ULP)** outputs to their corresponding slots inside `TE441c.bin` (both `TE_LOAD_STREAM` and `TE_LOAD_MEMORY`) and `TE441p.bin`.
+
+## 4. `te441_astro` Verification Against NASA/JPL Horizons
+
+The optional companion library (`include/te441_astro.h`, CMake target `te441::te441_astro`) is verified in `tests/test_te441_astro.c` against **23 official NASA/JPL Horizons geocentric observer rows** (`CENTER='500@399'`, `TIME_TYPE='TT'`) covering Sun, Moon, Mars, Jupiter barycenter, and Saturn barycenter across `3000 BC`, `1600`, `2000`, `2025`, and `2200`:
+
+| Ephemeris | Size | Max ICRF Residual (1600–2200) | Max Apparent Equ (1600–2200) | Max True Ecliptic (1600–2200) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`DE441.eph`** | `~2.79 GB` | **`0.022"`** | **`1.049"`** | **`1.034"`** |
+| **`TE441c.bin`** | `670.09 MB` | **`0.190"`** | **`1.049"`** | **`1.034"`** |
+| **`TE441p.bin`** | `905.75 KB` | **`1.941"`** | **`1.702"`** | **`1.714"`** |
+
+Notes on interpreting these residuals:
+- **ICRF (`TE_ASTRO_FRAME_ICRF`):** Tests `te_astro_tt_to_tdb()` + ephemeris position + iterative light-time correction (no precession or nutation). On `DE441.eph`, `0.022"` is at the `0.00001°` (`0.036"`) printout rounding limit of Horizons. On `TE441c.bin`, the `0.190"` maximum comes from the Moon (at ~384,000 km, `< 0.76 km` Chebyshev tolerance is `~0.19"` on the sky); all planets are sub-milliarcsecond.
+- **Apparent Equator & True Ecliptic (`TE_ASTRO_FRAME_TRUE_EQU`, `TE_ASTRO_FRAME_TRUE_ECL`):** Tests the full pipeline stacked together (`TT → TDB` + light-time + solar gravitational light deflection + annual aberration + Vondrák 2011 long-term precession + DE441 nutation). `TE441c.bin` is indistinguishable from `DE441.eph` (`1.049"` / `1.034"`). The `~1.05"` floor versus Horizons across 1600–2200 is an expected model difference: Horizons uses IAU 1976 / IAU 2000A precession-nutation, whereas `te441_astro` pairs Vondrák et al. (2011/2012) long-term precession (`±200,000 yr`) with DE441's built-in IAU 1980 nutation (`TE_BODY_NUTATION`).
+- **One-way light-time & phase/elongation:** All 23 rows also match Horizons light-time to `< 0.02 s` (`DE441.eph` / `TE441c.bin`) or `< 0.5 s` (`TE441p.bin`), and solar elongation (`S-O-T`) / phase angle (`S-T-O`) to `< 0.02°`.

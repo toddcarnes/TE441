@@ -4,6 +4,17 @@ All notable changes to TE441 are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-09
+
+### Added
+- **Optional Astronomical Companion Library (`te441_astro`):** Added a self-contained, zero-dependency pure-C17 companion library (`include/te441_astro.h`, `src/te441_astro_{time,frames,place,orbit}.c`, CMake targets `te441::te441_astro` and `te441::te441_astro_shared` when `TE441_BUILD_SHARED=ON`) valid across TE441's full 30,000-year span (`JED -3027215.5` to `7930192.5`):
+  - **Time & Calendar:** `TeAstroCalendar` (`GREGORIAN`, `JULIAN`, `HISTORICAL`) ↔ JD/MJD with exact `int64_t` floor arithmetic for negative Julian Dates, `TAI ↔ TT`, and pure-periodic Fairhead & Bretagnon analytical `TT ↔ TDB`.
+  - **Coordinate Frames & Long-Term Precession:** Alias-safe 3×3 matrix utilities, Cartesian ↔ Spherical (position + velocity), fixed J2000 Ecliptic & Galactic frames, **Vondrák, Capitaine & Wallace (2011/2012)** long-term precession (`±200,000 yr`, ICRS frame bias included), Earth nutation matrix + `te_astro_icrf_to_true_equ_matrix()`, and DE441 Lunar Principal Axes (PA) / Mean Earth (ME) / selenographic transforms.
+  - **Sky Place & Geometry:** Iterative light-time correction (`te_astro_light_time()`), general-relativistic solar light deflection, special-relativistic annual aberration, one-call `te_astro_geocentric_place()` across `ICRF`, `MEAN_EQU`, `TRUE_EQU`, `MEAN_ECL`, and `TRUE_ECL`, numerically stable angular separation, and phase/elongation/illumination geometry.
+  - **Astrodynamics:** `te_astro_gm_from_au3day2()` and osculating Keplerian elements (`te_astro_rv_to_kepler()` / `te_astro_kepler_to_rv()`) across elliptic, circular, equatorial, parabolic, and hyperbolic orbits.
+- **Independent Verification Suite (`tests/test_te441_astro.c`):** Added CTest `te441_astro_suite` and `te441_astro_shared_suite` verifying against SOFA/ERFA Vondrák 2011 reference vectors, Vallado orbital test cases, and **23 official NASA/JPL Horizons** geocentric observer rows (`3000 BC` to `2200`) across `TE441p.bin`, `TE441c.bin`, and `DE441.eph`.
+- **Benchmarks & SDK Packaging:** Added Section 4 (`te441_astro` NASA/JPL Horizons verification table) to `docs/BENCHMARKS.md`, and added `te441_astro` headers, sources, and static/shared CMake targets to `cmake --install` and Release SDK bundles.
+
 ## [1.2.0] - 2026-12-08
 
 ### Added
